@@ -397,6 +397,109 @@ class PandoraTests(unittest.TestCase):
             fh.write(raw)
         self.assertEqual(self.inspect(zp)["exit_code"], 3)
 
+    # --- SOTA 2026 CVE & parser-differential PoCs ---
+
+    def test_cve_2026_115905_zip_cloaking_lfh_swap(self):
+        zp = make_zip(self.p("cloak.zip"), [("safe_doc.txt", "benign")])
+        with open(zp, "rb") as fh:
+            raw = bytearray(fh.read())
+        raw[30:42] = b"drop_run.exe"
+        with open(zp, "wb") as fh:
+            fh.write(raw)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("LFH_MISMATCH", finding_codes(rep))
+
+    def test_ghsa_vjvj_lfh_cd_size_and_crc_mismatch(self):
+        for field_off, label in ((14, "crc"), (18, "csize"), (22, "usize")):
+            with self.subTest(field=label):
+                zp = make_zip(self.p(f"uv_{label}.zip"), [("pkg.py", "print(1)")], compression=zipfile.ZIP_STORED)
+                with open(zp, "rb") as fh:
+                    raw = bytearray(fh.read())
+                struct.pack_into("<I", raw, field_off, 9999)
+                with open(zp, "wb") as fh:
+                    fh.write(raw)
+                rep = self.inspect(zp)
+                self.assertEqual(rep["exit_code"], 2)
+                self.assertIn("LFH_SIZE_MISMATCH", finding_codes(rep))
+
+    def test_zip_data_descriptor_match_and_mismatch(self):
+        payload = b"streamed content"
+        name = b"stream.txt"
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        sz = len(payload)
+        for with_sig, bad, expect_code in ((True, False, 0), (False, False, 0), (True, True, 2)):
+            with self.subTest(with_sig=with_sig, bad=bad):
+                lfh = struct.pack("<4s3H4x3I2H", b"PK\x03\x04", 20, 0x8, 0, 0, 0, 0, len(name), 0) + name
+                dd_vals = (crc ^ 1, sz, sz) if bad else (crc, sz, sz)
+                dd = (b"PK\x07\x08" if with_sig else b"") + struct.pack("<3I", *dd_vals)
+                cd_off = len(lfh) + len(payload) + len(dd)
+                cd = struct.pack("<4s4H4x3I5H2I", b"PK\x01\x02", 20, 20, 0x8, 0, crc, sz, sz,
+                                 len(name), 0, 0, 0, 0, 0, 0) + name
+                eocd = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 1, 1, len(cd), cd_off, 0)
+                zp = self.p(f"dd_{int(with_sig)}_{int(bad)}.zip")
+                with open(zp, "wb") as fh:
+                    fh.write(lfh + payload + dd + cd + eocd)
+                rep = self.inspect(zp)
+                self.assertEqual(rep["exit_code"], expect_code)
+                if bad:
+                    self.assertIn("DD_SIZE_MISMATCH", finding_codes(rep))
+                else:
+                    self.assertNotIn("DD_SIZE_MISMATCH", finding_codes(rep))
+                    self.assertNotIn("LFH_SIZE_MISMATCH", finding_codes(rep))
+
+    def test_cve_2026_0866_zombie_zip_spoofed_method_and_crc(self):
+        zp = make_zip(self.p("zombie.zip"), [("a.txt", "hello world")], compression=zipfile.ZIP_STORED)
+        with open(zp, "rb") as fh:
+            raw = bytearray(fh.read())
+        # Spoof LFH method (offset 8) to DEFLATED=8 and LFH CRC (offset 14) to garbage
+        struct.pack_into("<H", raw, 8, zipfile.ZIP_DEFLATED)
+        struct.pack_into("<I", raw, 14, 0xDEADBEEF)
+        with open(zp, "wb") as fh:
+            fh.write(raw)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("LFH_MISMATCH", finding_codes(rep))
+        self.assertIn("LFH_SIZE_MISMATCH", finding_codes(rep))
+
+    def test_concatenated_multi_zip_and_polyglot_prefix(self):
+        z1 = make_zip(self.p("part1.zip"), [("decoy.txt", "clean")])
+        z2 = make_zip(self.p("part2.zip"), [("payload.txt", "second")])
+        concat = self.p("concat.zip")
+        with open(z1, "rb") as f1, open(z2, "rb") as f2, open(concat, "wb") as out:
+            out.write(f1.read() + f2.read())
+        rep = self.inspect(concat)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("MULTI_ZIP_EOCD", finding_codes(rep))
+        self.assertIn("POLYGLOT_PREFIX", finding_codes(rep))
+
+        # Polyglot prefix alone (no second EOCD) -> WARN only
+        poly = self.p("poly.zip")
+        with open(z1, "rb") as f1, open(poly, "wb") as out:
+            out.write(b"#!/bin/sh\necho hi\n" + f1.read())
+        prep = self.inspect(poly)
+        self.assertEqual(prep["exit_code"], 1)
+        self.assertIn("POLYGLOT_PREFIX", finding_codes(prep))
+        self.assertNotIn("MULTI_ZIP_EOCD", finding_codes(prep))
+
+        # Nested ZIP inside entry payload must NOT trigger MULTI_ZIP_EOCD
+        with open(z1, "rb") as f1:
+            inner_bytes = f1.read()
+        nested = make_zip(self.p("nested_ok.zip"), [("inner.zip", inner_bytes)], compression=zipfile.ZIP_STORED)
+        nrep = self.inspect(nested)
+        self.assertEqual(nrep["exit_code"], 1)
+        self.assertIn("NESTED_ARCHIVE", finding_codes(nrep))
+        self.assertNotIn("MULTI_ZIP_EOCD", finding_codes(nrep))
+
+    def test_cve_2026_11940_tar_hardlink_to_symlink_depth_shift(self):
+        tp = make_tar(self.p("cve11940.tar"), [
+            {"name": "sub/lnk", "type": tarfile.SYMTYPE, "linkname": "../ok.txt"},
+            {"name": "hl", "type": tarfile.LNKTYPE, "linkname": "sub/lnk"},
+        ])
+        rep = self.inspect(tp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("HARDLINK_TO_SYMLINK", finding_codes(rep))
+
     # --- Bombs & spoofed sizes ---
 
     def test_zip_ratio_bomb(self):

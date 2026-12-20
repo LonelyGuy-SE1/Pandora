@@ -21,7 +21,7 @@ python3 pandora.py <archive> --extract <dir>
 # Run live demo on compound malicious ZIP and TAR archives (built in a temp dir)
 python3 pandora.py --demo
 
-# Run the test suite (62 unit, adversarial, fuzz, differential, and Sprint gate tests)
+# Run the test suite (68 unit, adversarial, CVE PoC, fuzz, differential, and Sprint gate tests)
 python3 -m unittest discover -s tests -v
 ```
 
@@ -58,7 +58,11 @@ python3 -m unittest discover -s tests -v
 | `SYMLINK_ESCAPE` | CRITICAL | Symlink or hardlink target pointing outside root or to an absolute path |
 | `SYMLINK_CHAIN_ESCAPE` | CRITICAL | Entry traversing an N-step symlink chain resolving outside root |
 | `SYMLINK_LOOP` | CRITICAL | Self-loop, mutual cycle, or symlink resolution exceeding 16 hops |
-| `LFH_MISMATCH` | CRITICAL | ZIP Local File Header filename differs from Central Directory filename |
+| `LFH_MISMATCH` | CRITICAL | ZIP Local File Header filename or compression method differs from Central Directory (CVE-2026-115905, CVE-2026-0866) |
+| `LFH_SIZE_MISMATCH` | CRITICAL | ZIP LFH CRC-32, compressed size, or uncompressed size differs from CD when data descriptor bit 3 is unset (GHSA-vjvj-3m3f-fgmm, CVE-2026-0866) |
+| `DD_SIZE_MISMATCH` | CRITICAL | ZIP Data Descriptor (`PK\x07\x08` optional + CRC/sizes) differs from CD when bit 3 is set |
+| `MULTI_ZIP_EOCD` | CRITICAL | More than one End-of-Central-Directory (`PK\x05\x06`) signature outside entry payloads (concatenated multi-ZIP bypasses) |
+| `HARDLINK_TO_SYMLINK` | CRITICAL | TAR hardlink targeting a previously seen symlink (CVE-2026-11940 depth-shift bypass) |
 | `ZIP_OVERLAP` | CRITICAL | Overlapping compressed spans across ZIP entries (non-recursive zip bombs) |
 | `FILE_COUNT_BOMB` | CRITICAL | Archive entry count exceeds `--max-files` |
 | `BOMB_TOTAL_SIZE` | CRITICAL | Declared or streamed size exceeds `--max-bytes` |
@@ -75,6 +79,7 @@ python3 -m unittest discover -s tests -v
 | `CASE_COLLISION` | WARN | Distinct paths colliding under `unicodedata.normalize("NFC", path).casefold()` |
 | `NESTED_ARCHIVE` | WARN | Non-directory entry ending in `.zip`, `.tar`, `.tgz`, `.gz`, `.bz2`, or `.xz` |
 | `ENCRYPTED` | WARN | Encrypted ZIP entry (`flag_bits & 0x1`); skipped during inspection and extraction |
+| `POLYGLOT_PREFIX` | WARN | Prepended bytes before the first ZIP Local File Header (`min(header_offset) > 0`) |
 
 ### Explicitly Not Covered
 
@@ -85,11 +90,11 @@ python3 -m unittest discover -s tests -v
 
 ## Key Design Decisions
 
-- **LFH vs. Central Directory check and raw DEFLATE streaming:** `pandora.py` seeks directly to each ZIP entry's `header_offset`, unpacks the 30-byte Local File Header, and compares the decoded filename against the Central Directory (`LFH_MISMATCH`). It also checks raw `\x00` and control chars in mismatched LFH names that Python's `zipfile` truncates. For `STORED` and `DEFLATED` entries, it streams raw bytes directly through `zlib.decompressobj(-15)` in 64 KiB chunks so a spoofed `file_size` in the Central Directory cannot cause `ZipExtFile` to stop reading early and hide a bomb.
+- **LFH/DD vs. Central Directory reconciliation and raw DEFLATE streaming:** `pandora.py` unpacks the full 30-byte Local File Header (`<4s3H4x3I2H`) at each entry's `header_offset`, comparing filename, compression method, CRC-32, compressed size, and uncompressed size against the Central Directory (`LFH_MISMATCH`, `LFH_SIZE_MISMATCH` for CVE-2026-115905, GHSA-vjvj-3m3f-fgmm, and CVE-2026-0866). When bit 3 is set, it validates the trailing Data Descriptor (`DD_SIZE_MISMATCH`). It also checks raw `\x00` and control chars in mismatched LFH names that Python's `zipfile` truncates, scans for `PK\x05\x06` outside entry spans (`MULTI_ZIP_EOCD`) and prepended prefixes (`POLYGLOT_PREFIX`), and streams `STORED`/`DEFLATED` payloads via `zlib.decompressobj(-15)` so spoofed CD `file_size` cannot hide a bomb.
 - **Pipe-mode TAR inspection (`r|*`):** TAR archives (including `.tar.gz`, `.tar.bz2`, and `.tar.xz`) are opened in sequential streaming pipe mode instead of `r:*` with `getmembers()`. Member size limits are enforced before reading or skipping payload bytes, defeating pre-read compressed stream bombs without loading the archive into memory.
 - **N-step symlink dictionary:** Symlinks are recorded in extraction order as `{norm_link: target}` and every entry is resolved segment-by-segment up to 16 hops. This catches direct escapes, loops, and multi-hop chains (`a -> b`, `b -> /etc`, `a/passwd`) and prints resolved escape arrows (`a/passwd ──► /etc/passwd`).
 - **Staged safe extraction:** `--extract` runs full inspection first, refuses exit code `2` without creating or modifying `<dir>`, extracts only regular files and directories into a temporary staging directory with `os.path.realpath` containment checks and `0o644` permissions, and moves staged files into `<dir>` only after streaming finishes cleanly.
 
 ## AI Tool Usage
 
-AI coding assistance was used to draft, refine, and verify the implementation, test suite, and documentation.
+AI coding assistance was used to implement, test, and refine the code and documentation from the author's design and specifications.
