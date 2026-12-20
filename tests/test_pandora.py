@@ -186,6 +186,92 @@ class PandoraTests(unittest.TestCase):
         res = self.run_cli(zp, "--extract", out)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_extract_blocks_preexisting_symlink_in_dest_zip_and_tar(self):
+        for fmt in ("zip", "tar"):
+            with self.subTest(fmt=fmt, attack="dir_symlink"):
+                outside = self.p(f"outside_{fmt}_dir")
+                dest = self.p(f"dest_{fmt}_dir")
+                os.makedirs(outside)
+                os.makedirs(dest)
+                os.symlink(outside, os.path.join(dest, "sub"))
+                if fmt == "zip":
+                    arc = make_zip(self.p(f"symdest_{fmt}.zip"), [("first.txt", "1"), ("sub/pwn.txt", "2")])
+                else:
+                    arc = make_tar(self.p(f"symdest_{fmt}.tar"), [
+                        {"name": "first.txt", "data": b"1"},
+                        {"name": "sub/pwn.txt", "data": b"2"},
+                    ])
+                res = self.run_cli(arc, "--extract", dest)
+                self.assertEqual(res.returncode, 3)
+                self.assertFalse(os.path.exists(os.path.join(outside, "pwn.txt")))
+                self.assertFalse(os.path.exists(os.path.join(dest, "first.txt")))
+            with self.subTest(fmt=fmt, attack="file_symlink"):
+                outside = self.p(f"outside_{fmt}_file")
+                dest = self.p(f"dest_{fmt}_file")
+                os.makedirs(outside)
+                os.makedirs(dest)
+                victim = os.path.join(outside, "victim.txt")
+                with open(victim, "wb") as fh:
+                    fh.write(b"orig")
+                os.symlink(victim, os.path.join(dest, "target.txt"))
+                if fmt == "zip":
+                    arc = make_zip(self.p(f"fsym_{fmt}.zip"), [("target.txt", "overwritten")])
+                else:
+                    arc = make_tar(self.p(f"fsym_{fmt}.tar"), [{"name": "target.txt", "data": b"overwritten"}])
+                res = self.run_cli(arc, "--extract", dest)
+                self.assertEqual(res.returncode, 3)
+                with open(victim, "rb") as fh:
+                    self.assertEqual(fh.read(), b"orig")
+
+    def test_valid_zip64_clean_and_extracts(self):
+        zp = self.p("valid_z64.zip")
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            with zf.open(zipfile.ZipInfo("z64.txt"), "w", force_zip64=True) as out:
+                out.write(b"hello zip64 world")
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 0, rep["findings"])
+        self.assertNotIn("LFH_SIZE_MISMATCH", finding_codes(rep))
+        out_dir = self.p("out_z64")
+        res = self.run_cli(zp, "--extract", out_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(os.path.join(out_dir, "z64.txt"), "rb") as fh:
+            self.assertEqual(fh.read(), b"hello zip64 world")
+
+    def test_path_conflict_file_and_dir_clash(self):
+        cases = (
+            ("f_then_child", [("a", "file"), ("a/b", "nested")]),
+            ("child_then_f", [("a/b", "nested"), ("a", "file")]),
+            ("dir_then_f", [("a/", b""), ("a", "file")]),
+            ("f_then_dir", [("a", "file"), ("a/", b"")]),
+        )
+        for label, entries in cases:
+            with self.subTest(case=label):
+                zp = make_zip(self.p(f"clash_{label}.zip"), entries)
+                rep = self.inspect(zp)
+                self.assertEqual(rep["exit_code"], 2)
+                self.assertIn("PATH_CONFLICT", finding_codes(rep))
+                out = self.p(f"out_clash_{label}")
+                res = self.run_cli(zp, "--extract", out)
+                self.assertEqual(res.returncode, 2)
+                self.assertFalse(os.path.exists(out))
+
+    def test_render_report_escapes_ansi_control_sequences(self):
+        zp = make_zip(self.p("ansi.zip"), [("evil\x1b[2Jname.txt", "x")])
+        rep = self.inspect(zp)
+        rendered = pandora.render_report(rep, no_color=True)
+        self.assertNotIn("\x1b[2J", rendered)
+        self.assertIn("\\x1b[2J", rendered)
+
+    def test_safe_extract_midstream_bomb_cleans_staging_and_leaves_no_partial_files(self):
+        zp = make_zip(self.p("midbomb.zip"), [("a.bin", b"A" * 600), ("b.bin", b"B" * 600)])
+        out = self.p("midbomb_out")
+        before = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith(".pandora_")}
+        with self.assertRaises(ValueError):
+            pandora.safe_extract(zp, "zip", out, 1000)
+        after = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith(".pandora_")}
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(after - before, set())
+
     def test_clean_tar_variants(self):
         members = [
             {"name": "sub/", "type": tarfile.DIRTYPE},

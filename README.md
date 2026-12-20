@@ -2,8 +2,11 @@
 
 Pre-extraction security inspector and safe streaming extractor for ZIP and TAR archives.
 
-**Discipline:** Sprint  
-**Dependencies:** Python 3.10+ standard library only
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![Dependencies: stdlib only](https://img.shields.io/badge/dependencies-stdlib%20only-2EA043?style=flat-square)
+![Sprint: 297/300 lines](https://img.shields.io/badge/sprint-297%2F300%20lines-0969DA?style=flat-square)
+![Tests: 74 passing](https://img.shields.io/badge/tests-74%20passing-2EA043?style=flat-square)
+![Formats: ZIP and TAR](https://img.shields.io/badge/formats-ZIP%20%7C%20TAR-57606A?style=flat-square)
 
 ## Quick Start
 
@@ -20,7 +23,7 @@ python3 pandora.py <archive> --extract <dir>
 # Run live demo on compound malicious ZIP and TAR archives (built in a temp dir)
 python3 pandora.py --demo
 
-# Run the test suite (69 unit, adversarial, CVE PoC, fuzz, differential, and Sprint gate tests)
+# Run the test suite (74 unit, adversarial, CVE PoC, fuzz, differential, and Sprint gate tests)
 python3 -m unittest discover -s tests -v
 ```
 
@@ -40,10 +43,10 @@ python3 -m unittest discover -s tests -v
 
 | Code | Meaning |
 |---|---|
-| `0` | Clean (no findings) |
-| `1` | `WARN` findings only |
-| `2` | `CRITICAL` or `HIGH` findings detected (extraction refused, target dir untouched) |
-| `3` | Missing, unsupported, unreadable, or corrupt/truncated archive |
+| ![0](https://img.shields.io/badge/0-CLEAN-2EA043?style=flat-square) | Clean (no findings) |
+| ![1](https://img.shields.io/badge/1-WARN-CA8A04?style=flat-square) | `WARN` findings only |
+| ![2](https://img.shields.io/badge/2-BLOCKED-CF222E?style=flat-square) | `CRITICAL` or `HIGH` findings detected (extraction refused, target dir untouched) |
+| ![3](https://img.shields.io/badge/3-ERROR-57606A?style=flat-square) | Missing, unsupported, unreadable, or corrupt/truncated archive |
 
 ## Threat Matrix
 
@@ -51,34 +54,35 @@ python3 -m unittest discover -s tests -v
 
 | Code | Severity | Detection |
 |---|---|---|
-| `NULL_BYTE` | CRITICAL | `\x00` in entry name, link target, or raw ZIP Local File Header |
-| `ABS_PATH` | CRITICAL | Leading `/` or `\`, Windows drive letters (`C:\`, `C:/`), or UNC paths |
-| `ZIP_SLIP` | CRITICAL | `..` traversal escaping extraction root after `/` and `\` normalization |
-| `SYMLINK_ESCAPE` | CRITICAL | Symlink or hardlink target pointing outside root or to an absolute path |
-| `SYMLINK_CHAIN_ESCAPE` | CRITICAL | Entry traversing an N-step symlink chain resolving outside root |
-| `SYMLINK_LOOP` | CRITICAL | Self-loop, mutual cycle, or symlink resolution exceeding 16 hops |
-| `LFH_MISMATCH` | CRITICAL | ZIP Local File Header filename or compression method differs from Central Directory (CVE-2026-115905, CVE-2026-0866) |
-| `LFH_SIZE_MISMATCH` | CRITICAL | ZIP LFH CRC-32, compressed size, or uncompressed size differs from CD when data descriptor bit 3 is unset (GHSA-vjvj-3m3f-fgmm, CVE-2026-0866) |
-| `DD_SIZE_MISMATCH` | CRITICAL | ZIP Data Descriptor (`PK\x07\x08` optional + CRC/sizes) differs from CD when bit 3 is set |
-| `MULTI_ZIP_EOCD` | CRITICAL | More than one End-of-Central-Directory (`PK\x05\x06`) signature outside entry payloads (concatenated multi-ZIP bypasses) |
-| `HARDLINK_TO_SYMLINK` | CRITICAL | TAR hardlink targeting a previously seen symlink (CVE-2026-11940 depth-shift bypass) |
-| `ZIP_OVERLAP` | CRITICAL | Overlapping compressed spans across ZIP entries (non-recursive zip bombs) |
-| `FILE_COUNT_BOMB` | CRITICAL | Archive entry count exceeds `--max-files` |
-| `BOMB_TOTAL_SIZE` | CRITICAL | Declared or streamed size exceeds `--max-bytes` |
-| `STREAM_BOMB` | CRITICAL | Single TAR member size exceeds `--max-bytes` (aborted before reading payload) |
-| `SPOOFED_SIZE` | CRITICAL | Zero compressed size with nonzero output, STORED size mismatch, actual bytes > declared, or negative TAR size |
-| `SPECIAL_FILE` | CRITICAL | TAR device node or FIFO |
-| `UNICODE_BIDI` | HIGH | Bidi override/isolate characters (`U+202A` to `U+202E`, `U+2066` to `U+2069`, `U+200E` to `U+200F`) |
-| `DUPLICATE_ENTRY` | HIGH | Identical normalized path appearing more than once |
-| `BOMB_RATIO` | HIGH | Entry >= 64 KiB whose expansion ratio exceeds `--max-ratio` |
-| `CRC_MISMATCH` | HIGH | Computed CRC-32 differs from ZIP header CRC-32 |
-| `SPARSE_BOMB` | HIGH | GNU sparse TAR member |
-| `SETUID_BIT` | HIGH | TAR member with setuid (`0o4000`) or setgid (`0o2000`) mode bits |
-| `INVISIBLE_CHAR` | WARN | Zero-width chars (`U+200B` to `U+200D`, `U+FEFF`) or ASCII control chars |
-| `CASE_COLLISION` | WARN | Distinct paths colliding under `unicodedata.normalize("NFC", path).casefold()` |
-| `NESTED_ARCHIVE` | WARN | Non-directory entry ending in `.zip`, `.tar`, `.tgz`, `.gz`, `.bz2`, or `.xz` |
-| `ENCRYPTED` | WARN | Encrypted ZIP entry (`flag_bits & 0x1`); skipped during inspection and extraction |
-| `POLYGLOT_PREFIX` | WARN | Prepended bytes before the first ZIP Local File Header (`min(header_offset) > 0`) |
+| `NULL_BYTE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | `\x00` in entry name, link target, or raw ZIP Local File Header |
+| `ABS_PATH` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Leading `/` or `\`, Windows drive letters (`C:\`, `C:/`), or UNC paths |
+| `ZIP_SLIP` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | `..` traversal escaping extraction root after `/` and `\` normalization |
+| `SYMLINK_ESCAPE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Symlink or hardlink target pointing outside root or to an absolute path |
+| `SYMLINK_CHAIN_ESCAPE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Entry traversing an N-step symlink chain resolving outside root |
+| `SYMLINK_LOOP` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Self-loop, mutual cycle, or symlink resolution exceeding 16 hops |
+| `LFH_MISMATCH` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | ZIP Local File Header filename or compression method differs from Central Directory (CVE-2026-115905, CVE-2026-0866) |
+| `LFH_SIZE_MISMATCH` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | ZIP LFH CRC-32, compressed size, or uncompressed size differs from CD when bit 3 is unset and not a `0xFFFFFFFF` ZIP64 sentinel (GHSA-vjvj-3m3f-fgmm, CVE-2026-0866) |
+| `DD_SIZE_MISMATCH` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | ZIP Data Descriptor (`PK\x07\x08` optional + CRC/sizes) differs from CD when bit 3 is set |
+| `MULTI_ZIP_EOCD` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | More than one End-of-Central-Directory (`PK\x05\x06`) signature outside entry payloads (concatenated multi-ZIP bypasses) |
+| `HARDLINK_TO_SYMLINK` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | TAR hardlink targeting a previously seen symlink (CVE-2026-11940 depth-shift bypass) |
+| `ZIP_OVERLAP` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Overlapping compressed spans across ZIP entries (non-recursive zip bombs) |
+| `FILE_COUNT_BOMB` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Archive entry count exceeds `--max-files` |
+| `BOMB_TOTAL_SIZE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Declared or streamed size exceeds `--max-bytes` |
+| `STREAM_BOMB` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Single TAR member size exceeds `--max-bytes` (aborted before reading payload) |
+| `SPOOFED_SIZE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Zero compressed size with nonzero output, STORED size mismatch, actual bytes > declared, or negative TAR size |
+| `SPECIAL_FILE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | TAR device node or FIFO |
+| `UNICODE_BIDI` | ![HIGH](https://img.shields.io/badge/HIGH-D97706?style=flat-square) | Bidi override/isolate characters (`U+202A` to `U+202E`, `U+2066` to `U+2069`, `U+200E` to `U+200F`) |
+| `DUPLICATE_ENTRY` | ![HIGH](https://img.shields.io/badge/HIGH-D97706?style=flat-square) | Identical normalized path appearing more than once |
+| `PATH_CONFLICT` | ![HIGH](https://img.shields.io/badge/HIGH-D97706?style=flat-square) | Regular file colliding with a directory or parent path prefix (`a` vs `a/b` or `a/`) |
+| `BOMB_RATIO` | ![HIGH](https://img.shields.io/badge/HIGH-D97706?style=flat-square) | Entry >= 64 KiB whose expansion ratio exceeds `--max-ratio` |
+| `CRC_MISMATCH` | ![HIGH](https://img.shields.io/badge/HIGH-D97706?style=flat-square) | Computed CRC-32 differs from ZIP header CRC-32 |
+| `SPARSE_BOMB` | ![HIGH](https://img.shields.io/badge/HIGH-D97706?style=flat-square) | GNU sparse TAR member |
+| `SETUID_BIT` | ![HIGH](https://img.shields.io/badge/HIGH-D97706?style=flat-square) | TAR member with setuid (`0o4000`) or setgid (`0o2000`) mode bits |
+| `INVISIBLE_CHAR` | ![WARN](https://img.shields.io/badge/WARN-CA8A04?style=flat-square) | Zero-width chars (`U+200B` to `U+200D`, `U+FEFF`) or ASCII control chars |
+| `CASE_COLLISION` | ![WARN](https://img.shields.io/badge/WARN-CA8A04?style=flat-square) | Distinct paths colliding under `unicodedata.normalize("NFC", path).casefold()` |
+| `NESTED_ARCHIVE` | ![WARN](https://img.shields.io/badge/WARN-CA8A04?style=flat-square) | Non-directory entry ending in `.zip`, `.tar`, `.tgz`, `.gz`, `.bz2`, or `.xz` |
+| `ENCRYPTED` | ![WARN](https://img.shields.io/badge/WARN-CA8A04?style=flat-square) | Encrypted ZIP entry (`flag_bits & 0x1`); skipped during inspection and extraction |
+| `POLYGLOT_PREFIX` | ![WARN](https://img.shields.io/badge/WARN-CA8A04?style=flat-square) | Prepended bytes before the first ZIP Local File Header (`min(header_offset) > 0`) |
 
 ### Explicitly Not Covered
 
@@ -89,9 +93,9 @@ python3 -m unittest discover -s tests -v
 
 ## Key Design Decisions
 
-- **LFH/DD vs. Central Directory reconciliation and raw DEFLATE streaming:** `pandora.py` unpacks the full 30-byte Local File Header (`<4s3H4x3I2H`) at each entry's `header_offset`, comparing filename, compression method, CRC-32, compressed size, and uncompressed size against the Central Directory (`LFH_MISMATCH`, `LFH_SIZE_MISMATCH` for CVE-2026-115905, GHSA-vjvj-3m3f-fgmm, and CVE-2026-0866). When bit 3 is set, it validates the trailing Data Descriptor (`DD_SIZE_MISMATCH`). It also checks raw `\x00` and control chars in mismatched LFH names that Python's `zipfile` truncates, scans for `PK\x05\x06` outside entry spans (`MULTI_ZIP_EOCD`) and prepended prefixes (`POLYGLOT_PREFIX`), and streams `STORED`/`DEFLATED` payloads via `zlib.decompressobj(-15)` so spoofed CD `file_size` cannot hide a bomb.
+- **LFH/DD reconciliation and raw DEFLATE streaming:** `pandora.py` unpacks the 30-byte Local File Header (`<4s3H4x3I2H`) to catch filename, method, CRC, and size differentials (CVE-2026-115905, GHSA-vjvj-3m3f-fgmm, CVE-2026-0866), honoring `0xFFFFFFFF` ZIP64 sentinels and validating trailing Data Descriptors when bit 3 is set. It also scans raw chunks for `PK\x05\x06` outside entry spans (`MULTI_ZIP_EOCD`) and prepended prefixes (`POLYGLOT_PREFIX`). `STORED`/`DEFLATED` payloads stream directly through `zlib.decompressobj(-15)` so a spoofed CD `file_size` cannot truncate bomb detection.
 - **Pipe-mode TAR inspection (`r|*`):** TAR archives (including `.tar.gz`, `.tar.bz2`, and `.tar.xz`) are opened in sequential streaming pipe mode instead of `r:*` with `getmembers()`. Member size limits are enforced before reading or skipping payload bytes, defeating pre-read compressed stream bombs without loading the archive into memory.
 - **N-step symlink dictionary:** Symlinks are recorded in extraction order as `{norm_link: target}` and every entry is resolved segment-by-segment up to 16 hops. This catches direct escapes, loops, and multi-hop chains (`a -> b`, `b -> /etc`, `a/passwd`) and prints resolved escape arrows (`a/passwd ──► /etc/passwd`).
-- **Staged safe extraction:** `--extract` runs full inspection first, refuses exit code `2` without creating or modifying `<dir>`, extracts only regular files and directories into a temporary staging directory with `os.path.realpath` containment checks and `0o644` permissions, and moves staged files into `<dir>` only after streaming finishes cleanly.
+- **Staged safe extraction and terminal safety:** `--extract` refuses exit code `2` without touching `<dir>`, stages only regular files and directories (`0o644`) with `os.path.realpath` containment (safe internal symlinks are intentionally skipped during extraction), and validates all existing destination components for symlinks before moving any file. Existing regular files at the same path inside `<dir>` are overwritten when extraction succeeds; rendered output escapes ASCII control chars (`0x00` to `0x1f`, `0x7f`) to block terminal ANSI injection.
 
 Generative AI assistance was used to build the project
