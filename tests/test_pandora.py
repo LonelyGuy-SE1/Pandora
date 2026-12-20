@@ -1,0 +1,771 @@
+"""Comprehensive unit, adversarial, fuzz, differential, and Sprint gate tests for pandora."""
+import ast
+import io
+import json
+import os
+import random
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tokenize
+import unicodedata
+import unittest
+import zipfile
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "pandora.py")
+sys.path.insert(0, ROOT)
+import pandora  # noqa: E402
+
+
+def make_zip(path, entries, compression=zipfile.ZIP_DEFLATED):
+    """entries: list of (name, data_or_bytes, optional_kwargs dict)."""
+    with zipfile.ZipFile(path, "w", compression) as zf:
+        for item in entries:
+            name, data = item[0], item[1]
+            kw = item[2] if len(item) > 2 else {}
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            zi = zipfile.ZipInfo(name)
+            zi.compress_type = kw.get("compress_type", compression)
+            if kw.get("symlink"):
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+            elif name.endswith("/"):
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFDIR | 0o755) << 16
+            else:
+                zi.create_system = 3
+                zi.external_attr = (stat.S_IFREG | 0o644) << 16
+            if kw.get("flag_bits"):
+                zi.flag_bits |= kw["flag_bits"]
+            zf.writestr(zi, data)
+    return path
+
+
+def make_tar(path, members, mode="w"):
+    """members: list of dict(name, data, type, mode, linkname, size)."""
+    with tarfile.open(path, mode) as tf:
+        for m in members:
+            data = m.get("data", b"")
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            ti = tarfile.TarInfo(m["name"])
+            ti.type = m.get("type", tarfile.REGTYPE)
+            ti.mode = m.get("mode", 0o755 if ti.type == tarfile.DIRTYPE else 0o644)
+            ti.linkname = m.get("linkname", "")
+            ti.size = m["size"] if "size" in m else len(data)
+            tf.addfile(ti, io.BytesIO(data) if data and ti.type == tarfile.REGTYPE else None)
+    return path
+
+
+def make_sparse_tar(path, name="sparse.bin", real_size=1024):
+    """Build a minimal GNU sparse tar header (type 'S') with 0-byte payload."""
+    ti = tarfile.TarInfo(name)
+    ti.type = tarfile.GNUTYPE_SPARSE
+    ti.size = 0
+    raw = bytearray(ti.tobuf(tarfile.GNU_FORMAT))
+    # Populate GNU sparse realsize field at offset 483 (12-byte octal)
+    raw[483:495] = f"{real_size:011o}\x00".encode("ascii")
+    # Recompute header checksum
+    raw[148:156] = b"        "
+    chk = sum(raw)
+    raw[148:156] = f"{chk:06o}\x00 ".encode("ascii")
+    with open(path, "wb") as fh:
+        fh.write(raw)
+        fh.write(b"\x00" * 1024)
+    return path
+
+
+def make_encrypted_zip(path, name="secret.txt", payload=b"topsecret"):
+    """Build a single-entry ZIP with general purpose encryption bit 0x1 set."""
+    make_zip(path, [(name, payload)], compression=zipfile.ZIP_STORED)
+    with open(path, "rb") as fh:
+        raw = bytearray(fh.read())
+    # Set bit 0 in LFH flag_bits (offset 6) and CD flag_bits
+    raw[6] |= 0x01
+    cd_off = raw.index(b"PK\x01\x02")
+    raw[cd_off + 8] |= 0x01
+    with open(path, "wb") as fh:
+        fh.write(raw)
+    return path
+
+
+def patch_cd_field(path, entry_idx, offset_from_cd_sig, fmt, value):
+    """Patch a field inside the Nth Central Directory header of a ZIP."""
+    with open(path, "rb") as fh:
+        raw = bytearray(fh.read())
+    pos = -1
+    for _ in range(entry_idx + 1):
+        pos = raw.index(b"PK\x01\x02", pos + 1)
+    struct.pack_into(fmt, raw, pos + offset_from_cd_sig, value)
+    with open(path, "wb") as fh:
+        fh.write(raw)
+    return path
+
+
+def finding_codes(report):
+    return {f["code"] for f in report["findings"]}
+
+
+def tree_files(root):
+    out = {}
+    for cur, dirs, files in os.walk(root):
+        for d in dirs:
+            out[os.path.relpath(os.path.join(cur, d), root) + "/"] = None
+        for f in files:
+            p = os.path.join(cur, f)
+            with open(p, "rb") as fh:
+                out[os.path.relpath(p, root)] = fh.read()
+    return out
+
+
+class PandoraTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def p(self, name):
+        return os.path.join(self.dir, name)
+
+    def inspect(self, path, **kw):
+        return pandora.inspect_archive(path, **kw)
+
+    def run_cli(self, *args, env=None):
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+        return subprocess.run(
+            [sys.executable, SCRIPT, *args],
+            capture_output=True, text=True, env=run_env, timeout=15,
+        )
+
+    # --- Clean archives & byte-identical extraction ---
+
+    def test_clean_zip(self):
+        zp = make_zip(self.p("clean.zip"), [
+            ("docs/", b""),
+            ("docs/readme.txt", "hello utf-8 café"),
+            ("empty.txt", b""),
+            ("a/../b/ok.txt", "stays inside"),
+        ])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertEqual(rep["format"], "zip")
+        self.assertEqual(rep["findings"], [])
+        out = self.p("out_zip")
+        res = self.run_cli(zp, "--extract", out)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        files = tree_files(out)
+        self.assertEqual(files["docs/readme.txt"], "hello utf-8 café".encode("utf-8"))
+        self.assertEqual(files["empty.txt"], b"")
+        self.assertEqual(files["b/ok.txt"], b"stays inside")
+        mode = stat.S_IMODE(os.stat(os.path.join(out, "docs/readme.txt")).st_mode)
+        self.assertEqual(mode, 0o644)
+
+    def test_clean_empty_zip(self):
+        zp = make_zip(self.p("empty.zip"), [])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertEqual(rep["summary"]["total_entries"], 0)
+
+    def test_clean_tar_variants(self):
+        members = [
+            {"name": "sub/", "type": tarfile.DIRTYPE},
+            {"name": "sub/file.txt", "data": b"tar payload"},
+            {"name": "sub/empty.txt", "data": b""},
+            {"name": "sub/café.txt", "data": "naïve".encode("utf-8")},
+            {"name": "emptydir/", "type": tarfile.DIRTYPE},
+        ]
+        for ext, mode, expected_fmt in (
+            ("tar", "w", "tar"),
+            ("tar.gz", "w:gz", "tar.gz"),
+            ("tar.bz2", "w:bz2", "tar.bz2"),
+            ("tar.xz", "w:xz", "tar.xz"),
+        ):
+            with self.subTest(fmt=expected_fmt):
+                tp = make_tar(self.p(f"clean.{ext}"), members, mode=mode)
+                rep = self.inspect(tp)
+                self.assertEqual(rep["exit_code"], 0)
+                self.assertEqual(rep["format"], expected_fmt)
+                out = self.p(f"out_{ext}")
+                res = self.run_cli(tp, "--extract", out)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                files = tree_files(out)
+                self.assertEqual(files["sub/file.txt"], b"tar payload")
+                self.assertEqual(files["sub/empty.txt"], b"")
+                self.assertEqual(files["sub/café.txt"], "naïve".encode("utf-8"))
+                self.assertIn("emptydir/", files)
+
+    def test_extract_into_existing_dir(self):
+        zp = make_zip(self.p("exist.zip"), [("new.txt", "hi")])
+        out = self.p("already")
+        os.makedirs(out)
+        with open(os.path.join(out, "keep.txt"), "w") as fh:
+            fh.write("old")
+        res = self.run_cli(zp, "--extract", out)
+        self.assertEqual(res.returncode, 0)
+        with open(os.path.join(out, "keep.txt")) as fh:
+            self.assertEqual(fh.read(), "old")
+        with open(os.path.join(out, "new.txt")) as fh:
+            self.assertEqual(fh.read(), "hi")
+
+    def test_zip_utf8_filename_no_false_lfh_mismatch(self):
+        zp = make_zip(self.p("utf8.zip"), [("日本語/ファイル.txt", "ok")])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertNotIn("LFH_MISMATCH", finding_codes(rep))
+
+    # --- Path traversal & absolute path attacks ---
+
+    def test_zip_slip_unix(self):
+        zp = make_zip(self.p("slip1.zip"), [("../evil", "x")])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("ZIP_SLIP", finding_codes(rep))
+
+    def test_zip_slip_backslash(self):
+        zp = make_zip(self.p("slip2.zip"), [("a\\..\\..\\b", "x")])
+        rep = self.inspect(zp)
+        self.assertIn("ZIP_SLIP", finding_codes(rep))
+
+    def test_zip_slip_deep(self):
+        zp = make_zip(self.p("slip3.zip"), [("a/b/../../../c", "x")])
+        self.assertIn("ZIP_SLIP", finding_codes(self.inspect(zp)))
+
+    def test_tar_slip(self):
+        tp = make_tar(self.p("slip.tar"), [{"name": "../../etc/passwd", "data": b"x"}])
+        self.assertIn("ZIP_SLIP", finding_codes(self.inspect(tp)))
+
+    def test_abs_posix(self):
+        zp = make_zip(self.p("abs1.zip"), [("/etc/passwd", "x")])
+        self.assertIn("ABS_PATH", finding_codes(self.inspect(zp)))
+
+    def test_abs_windows_drive_backslash(self):
+        zp = make_zip(self.p("abs2.zip"), [("C:\\Windows\\win.ini", "x")])
+        self.assertIn("ABS_PATH", finding_codes(self.inspect(zp)))
+
+    def test_abs_windows_drive_slash(self):
+        zp = make_zip(self.p("abs3.zip"), [("C:/Windows/win.ini", "x")])
+        self.assertIn("ABS_PATH", finding_codes(self.inspect(zp)))
+
+    def test_abs_unc_backslash(self):
+        zp = make_zip(self.p("abs4.zip"), [("\\\\host\\share\\evil", "x")])
+        self.assertIn("ABS_PATH", finding_codes(self.inspect(zp)))
+
+    def test_abs_unc_slash(self):
+        zp = make_zip(self.p("abs5.zip"), [("//host/share/evil", "x")])
+        self.assertIn("ABS_PATH", finding_codes(self.inspect(zp)))
+
+    # --- Symlink & hardlink attacks ---
+
+    def test_zip_direct_symlink_escape_abs(self):
+        zp = make_zip(self.p("sym1.zip"), [("lnk", "/etc/passwd", {"symlink": True})])
+        rep = self.inspect(zp)
+        self.assertIn("SYMLINK_ESCAPE", finding_codes(rep))
+        self.assertEqual(rep["entries"][0]["resolved"], "/etc/passwd")
+
+    def test_zip_direct_symlink_escape_rel(self):
+        zp = make_zip(self.p("sym2.zip"), [("sub/lnk", "../../etc", {"symlink": True})])
+        rep = self.inspect(zp)
+        self.assertIn("SYMLINK_ESCAPE", finding_codes(rep))
+
+    def test_zip_safe_internal_symlink(self):
+        zp = make_zip(self.p("sym_ok.zip"), [
+            ("real/", b""),
+            ("real/a.txt", "ok"),
+            ("link", "real", {"symlink": True}),
+            ("link/a.txt", "still inside"),
+        ])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 0)
+
+    def test_zip_nstep_symlink_chain_escape(self):
+        zp = make_zip(self.p("chain.zip"), [
+            ("a", "b", {"symlink": True}),
+            ("b", "c", {"symlink": True}),
+            ("c", "/etc", {"symlink": True}),
+            ("a/passwd", "root"),
+        ])
+        rep = self.inspect(zp)
+        self.assertIn("SYMLINK_CHAIN_ESCAPE", finding_codes(rep))
+        self.assertEqual(rep["entries"][-1]["resolved"], "/etc/passwd")
+        rendered = pandora.render_report(rep, no_color=True)
+        self.assertIn("a/passwd ──► /etc/passwd", rendered)
+
+    def test_zip_relative_symlink_chain_escape(self):
+        zp = make_zip(self.p("chain_rel.zip"), [
+            ("a", "b", {"symlink": True}),
+            ("b", "../..", {"symlink": True}),
+            ("a/pwn", "x"),
+        ])
+        rep = self.inspect(zp)
+        self.assertIn("SYMLINK_CHAIN_ESCAPE", finding_codes(rep))
+
+    def test_zip_symlink_self_loop(self):
+        zp = make_zip(self.p("loop1.zip"), [("a", "a", {"symlink": True})])
+        self.assertIn("SYMLINK_LOOP", finding_codes(self.inspect(zp)))
+
+    def test_zip_symlink_mutual_loop(self):
+        zp = make_zip(self.p("loop2.zip"), [
+            ("a", "b", {"symlink": True}),
+            ("b", "a", {"symlink": True}),
+        ])
+        self.assertIn("SYMLINK_LOOP", finding_codes(self.inspect(zp)))
+
+    def test_zip_symlink_long_hop_loop(self):
+        entries = [(f"l{i}", f"l{i+1}", {"symlink": True}) for i in range(18)]
+        entries.append(("l0/x", "payload"))
+        zp = make_zip(self.p("loop18.zip"), entries)
+        # No loop actually, just deep valid chain > MAX_HOPS -> flagged as SYMLINK_LOOP
+        self.assertIn("SYMLINK_LOOP", finding_codes(self.inspect(zp)))
+
+    def test_zip_symlink_bounded_payload(self):
+        zp = make_zip(self.p("bigsym.zip"), [("lnk", "x" * 10000, {"symlink": True})])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertEqual(rep["entries"][0]["kind"], "symlink")
+
+    def test_tar_hardlink_escape_abs(self):
+        tp = make_tar(self.p("hl1.tar"), [
+            {"name": "hl", "type": tarfile.LNKTYPE, "linkname": "/etc/shadow"}
+        ])
+        rep = self.inspect(tp)
+        self.assertIn("SYMLINK_ESCAPE", finding_codes(rep))
+        self.assertEqual(rep["entries"][0]["resolved"], "/etc/shadow")
+
+    def test_tar_hardlink_escape_rel(self):
+        tp = make_tar(self.p("hl2.tar"), [
+            {"name": "hl", "type": tarfile.LNKTYPE, "linkname": "../secret"}
+        ])
+        self.assertIn("SYMLINK_ESCAPE", finding_codes(self.inspect(tp)))
+
+    def test_tar_hardlink_via_symlink_escape(self):
+        tp = make_tar(self.p("hl_sym.tar"), [
+            {"name": "d", "type": tarfile.SYMTYPE, "linkname": "/etc"},
+            {"name": "hl", "type": tarfile.LNKTYPE, "linkname": "d/passwd"},
+        ])
+        self.assertIn("SYMLINK_ESCAPE", finding_codes(self.inspect(tp)))
+
+    def test_tar_symlink_chain_escape(self):
+        tp = make_tar(self.p("tar_chain.tar"), [
+            {"name": "a", "type": tarfile.SYMTYPE, "linkname": "b"},
+            {"name": "b", "type": tarfile.SYMTYPE, "linkname": "/tmp"},
+            {"name": "a/drop", "data": b"boom"},
+        ])
+        rep = self.inspect(tp)
+        self.assertIn("SYMLINK_CHAIN_ESCAPE", finding_codes(rep))
+        self.assertEqual(rep["entries"][-1]["resolved"], "/tmp/drop")
+
+    # --- ZIP binary header attacks ---
+
+    def test_zip_lfh_mismatch(self):
+        zp = make_zip(self.p("lfh.zip"), [("innocent.txt", "data")])
+        with zipfile.ZipFile(zp, "r") as zf:
+            off = zf.getinfo("innocent.txt").header_offset + 30
+        with open(zp, "rb") as fh:
+            raw = bytearray(fh.read())
+        raw[off:off + 12] = b"evil_run.exe"
+        with open(zp, "wb") as fh:
+            fh.write(raw)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("LFH_MISMATCH", finding_codes(rep))
+
+    def test_zip_overlap_spans(self):
+        zp = make_zip(self.p("overlap.zip"), [("a.txt", "A" * 50), ("b.txt", "B" * 50)],
+                      compression=zipfile.ZIP_STORED)
+        # Point b.txt's CD header_offset (offset +42) to 0 so it overlaps a.txt
+        patch_cd_field(zp, 1, 42, "<I", 0)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("ZIP_OVERLAP", finding_codes(rep))
+
+    def test_zip_invalid_lfh_signature(self):
+        zp = make_zip(self.p("bad_lfh.zip"), [("a.txt", "hi")])
+        with open(zp, "rb") as fh:
+            raw = bytearray(fh.read())
+        raw[0:4] = b"XXXX"
+        with open(zp, "wb") as fh:
+            fh.write(raw)
+        self.assertEqual(self.inspect(zp)["exit_code"], 3)
+
+    # --- Bombs & spoofed sizes ---
+
+    def test_zip_ratio_bomb(self):
+        zp = make_zip(self.p("ratio.zip"), [("bomb.bin", b"\x00" * 150_000)])
+        rep = self.inspect(zp, max_ratio=50.0)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("BOMB_RATIO", finding_codes(rep))
+
+    def test_zip_small_file_no_ratio_false_positive(self):
+        zp = make_zip(self.p("small_zeros.zip"), [("tiny.bin", b"\x00" * 10_000)])
+        rep = self.inspect(zp, max_ratio=2.0)
+        self.assertNotIn("BOMB_RATIO", finding_codes(rep))
+
+    def test_zip_total_size_bomb_single_and_cumulative(self):
+        zp1 = make_zip(self.p("tot1.zip"), [("big.bin", b"A" * 2048)])
+        self.assertIn("BOMB_TOTAL_SIZE", finding_codes(self.inspect(zp1, max_bytes=1024)))
+        zp2 = make_zip(self.p("tot2.zip"), [("a.bin", b"A" * 700), ("b.bin", b"B" * 700)])
+        self.assertIn("BOMB_TOTAL_SIZE", finding_codes(self.inspect(zp2, max_bytes=1024)))
+
+    def test_zip_file_count_bomb(self):
+        zp = make_zip(self.p("many.zip"), [(f"f{i}.txt", "x") for i in range(10)])
+        self.assertIn("FILE_COUNT_BOMB", finding_codes(self.inspect(zp, max_files=5)))
+
+    def test_zip_spoofed_zero_compress_size(self):
+        zp = make_zip(self.p("spoof0.zip"), [("f.txt", "hello world")])
+        patch_cd_field(zp, 0, 20, "<I", 0)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("SPOOFED_SIZE", finding_codes(rep))
+
+    def test_zip_spoofed_smaller_file_size(self):
+        zp = make_zip(self.p("spoof_sm.zip"), [("f.txt", "A" * 1000)], compression=zipfile.ZIP_STORED)
+        # Patch CD uncompressed file_size (offset +24) to 10 bytes
+        patch_cd_field(zp, 0, 24, "<I", 10)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("SPOOFED_SIZE", finding_codes(rep))
+
+    def test_zip_spoofed_smaller_deflated_file_size(self):
+        zp = make_zip(self.p("spoof_def.zip"), [("f.txt", "A" * 1000)], compression=zipfile.ZIP_DEFLATED)
+        patch_cd_field(zp, 0, 24, "<I", 10)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("SPOOFED_SIZE", finding_codes(rep))
+
+    def test_tar_gz_streaming_bomb_exits_early(self):
+        # Write a .tar.gz whose first header claims 500 MB (far > default 100 MB) without 500 MB data
+        tp = self.p("bomb.tar.gz")
+        with tarfile.open(tp, "w:gz") as tf:
+            ti = tarfile.TarInfo("huge.bin")
+            ti.size = 500_000_000
+            # Write header directly into tarfile's underlying file object to avoid emitting 500 MB
+            tf.fileobj.write(ti.tobuf())
+        rep = self.inspect(tp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("STREAM_BOMB", finding_codes(rep))
+
+    def test_tar_cumulative_total_bomb(self):
+        tp = make_tar(self.p("t_tot.tar"), [
+            {"name": "a.bin", "data": b"A" * 800},
+            {"name": "b.bin", "data": b"B" * 800},
+        ])
+        self.assertIn("BOMB_TOTAL_SIZE", finding_codes(self.inspect(tp, max_bytes=1024)))
+
+    def test_tar_file_count_bomb(self):
+        tp = make_tar(self.p("t_many.tar"), [{"name": f"f{i}", "data": b"x"} for i in range(8)])
+        self.assertIn("FILE_COUNT_BOMB", finding_codes(self.inspect(tp, max_files=3)))
+
+    def test_tar_negative_size(self):
+        tp = self.p("neg.tar")
+        ti = tarfile.TarInfo("neg.bin")
+        raw = bytearray(ti.tobuf(tarfile.GNU_FORMAT))
+        # GNU base-256 negative number for size at offset 124 (0xff prefix)
+        raw[124:136] = b"\xff" * 12
+        raw[148:156] = b"        "
+        raw[148:156] = f"{sum(raw):06o}\x00 ".encode("ascii")
+        with open(tp, "wb") as fh:
+            fh.write(raw + b"\x00" * 1024)
+        rep = self.inspect(tp)
+        # Python tarfile rejects GNU negative base-256 offsets with ReadError -> exit 3
+        self.assertIn(rep["exit_code"], (2, 3))
+        self.assertTrue(finding_codes(rep) & {"SPOOFED_SIZE", "ARCHIVE_ERROR"})
+
+    # --- TAR special members ---
+
+    def test_tar_sparse_bomb(self):
+        tp = make_sparse_tar(self.p("sparse.tar"))
+        rep = self.inspect(tp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("SPARSE_BOMB", finding_codes(rep))
+
+    def test_tar_special_files_fifo_and_devs(self):
+        for kind, label in ((tarfile.FIFOTYPE, "fifo"), (tarfile.CHRTYPE, "chr"), (tarfile.BLKTYPE, "blk")):
+            with self.subTest(kind=label):
+                tp = make_tar(self.p(f"{label}.tar"), [{"name": label, "type": kind}])
+                rep = self.inspect(tp)
+                self.assertEqual(rep["exit_code"], 2)
+                self.assertIn("SPECIAL_FILE", finding_codes(rep))
+
+    def test_tar_setuid_and_setgid(self):
+        for mode, label in ((0o4755, "suid"), (0o2755, "sgid")):
+            with self.subTest(mode=label):
+                tp = make_tar(self.p(f"{label}.tar"), [{"name": label, "data": b"x", "mode": mode}])
+                rep = self.inspect(tp)
+                self.assertEqual(rep["exit_code"], 2)
+                self.assertIn("SETUID_BIT", finding_codes(rep))
+
+    # --- Duplicates, Unicode, control chars, nested archives ---
+
+    def test_duplicate_entry_zip_and_tar(self):
+        zp = make_zip(self.p("dup.zip"), [("a.txt", "1"), ("a.txt", "2")])
+        self.assertIn("DUPLICATE_ENTRY", finding_codes(self.inspect(zp)))
+        tp = make_tar(self.p("dup.tar"), [{"name": "a.txt", "data": b"1"}, {"name": "a.txt", "data": b"2"}])
+        self.assertIn("DUPLICATE_ENTRY", finding_codes(self.inspect(tp)))
+
+    def test_case_collision(self):
+        zp = make_zip(self.p("case.zip"), [("Readme.md", "1"), ("readme.md", "2")])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 1)
+        self.assertIn("CASE_COLLISION", finding_codes(rep))
+
+    def test_nfc_nfd_collision(self):
+        nfc = unicodedata.normalize("NFC", "café.txt")
+        nfd = unicodedata.normalize("NFD", "café.txt")
+        self.assertNotEqual(nfc, nfd)
+        zp = make_zip(self.p("norm.zip"), [(nfc, "1"), (nfd, "2")])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 1)
+        self.assertIn("CASE_COLLISION", finding_codes(rep))
+
+    def test_null_byte_in_name_and_tar_link(self):
+        tp = self.p("pax_null.tar")
+        with tarfile.open(tp, "w", format=tarfile.PAX_FORMAT) as tf:
+            ti = tarfile.TarInfo("safe")
+            ti.type = tarfile.SYMTYPE
+            ti.pax_headers = {"path": "good\x00evil", "linkpath": "ok\x00/etc/passwd"}
+            tf.addfile(ti)
+        rep = self.inspect(tp)
+        nulls = [f for f in rep["findings"] if f["code"] == "NULL_BYTE"]
+        self.assertEqual(len(nulls), 2)
+        zp = make_zip(self.p("null.zip"), [("good_evil", "x")])
+        with open(zp, "rb") as fh:
+            raw = fh.read().replace(b"good_evil", b"good\x00evil")
+        with open(zp, "wb") as fh:
+            fh.write(raw)
+        zrep = self.inspect(zp)
+        self.assertIn("NULL_BYTE", finding_codes(zrep))
+        self.assertIn("LFH_MISMATCH", finding_codes(zrep))
+
+    def test_unicode_bidi_chars(self):
+        for cp in (0x202E, 0x202A, 0x2066, 0x2069, 0x200E, 0x200F):
+            with self.subTest(cp=hex(cp)):
+                zp = make_zip(self.p(f"bidi_{cp:x}.zip"), [(f"a{chr(cp)}b.txt", "x")])
+                rep = self.inspect(zp)
+                self.assertEqual(rep["exit_code"], 2)
+                self.assertIn("UNICODE_BIDI", finding_codes(rep))
+
+    def test_invisible_and_control_chars(self):
+        for ch, label in (("\u200b", "zwsp"), ("\ufeff", "bom"), ("\x07", "bel"), ("\x1b", "esc")):
+            with self.subTest(char=label):
+                zp = make_zip(self.p(f"inv_{label}.zip"), [(f"a{ch}b.txt", "x")])
+                rep = self.inspect(zp)
+                self.assertEqual(rep["exit_code"], 1)
+                self.assertIn("INVISIBLE_CHAR", finding_codes(rep))
+
+    def test_nested_archives_and_dir_not_flagged(self):
+        zp = make_zip(self.p("nested.zip"), [
+            ("inner.zip", b"x"), ("inner.tar", b"x"), ("inner.tgz", b"x"),
+            ("inner.gz", b"x"), ("inner.bz2", b"x"), ("inner.xz", b"x"),
+            ("folder.zip/", b""),
+        ])
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 1)
+        nested = [f["entry"] for f in rep["findings"] if f["code"] == "NESTED_ARCHIVE"]
+        self.assertEqual(len(nested), 6)
+        self.assertNotIn("folder.zip/", nested)
+
+    # --- Encrypted ZIP & CRC mismatch ---
+
+    def test_encrypted_zip_warn_and_extract_skips(self):
+        zp = make_encrypted_zip(self.p("enc.zip"))
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 1)
+        self.assertIn("ENCRYPTED", finding_codes(rep))
+        out = self.p("out_enc")
+        res = self.run_cli(zp, "--extract", out)
+        self.assertEqual(res.returncode, 1)
+
+    def test_zip_crc_mismatch(self):
+        zp = make_zip(self.p("crc.zip"), [("data.txt", "hello world")], compression=zipfile.ZIP_STORED)
+        # Flip one payload byte after local header (30 + 8 = 38)
+        with open(zp, "rb") as fh:
+            raw = bytearray(fh.read())
+        raw[38] ^= 0xFF
+        with open(zp, "wb") as fh:
+            fh.write(raw)
+        rep = self.inspect(zp)
+        self.assertEqual(rep["exit_code"], 2)
+        self.assertIn("CRC_MISMATCH", finding_codes(rep))
+
+    # --- Corrupt, missing, truncated inputs (exit 3, zero tracebacks) ---
+
+    def test_error_exit_3_cases(self):
+        missing = self.p("nope.zip")
+        empty = self.p("empty.bin")
+        open(empty, "wb").close()
+        garbage = self.p("garbage.bin")
+        with open(garbage, "wb") as fh:
+            fh.write(os.urandom(256))
+        trunc_zip = make_zip(self.p("tz.zip"), [("a.txt", "hello" * 20)])
+        with open(trunc_zip, "rb") as fh:
+            data = fh.read()[:15]
+        with open(trunc_zip, "wb") as fh:
+            fh.write(data)
+        trunc_tar = make_tar(self.p("tt.tar"), [{"name": "a.txt", "data": b"A" * 2048}])
+        with open(trunc_tar, "rb") as fh:
+            data = fh.read()[:700]
+        with open(trunc_tar, "wb") as fh:
+            fh.write(data)
+        trunc_gz = make_tar(self.p("tg.tar.gz"), [{"name": "a.txt", "data": b"A" * 2048}], mode="w:gz")
+        with open(trunc_gz, "rb") as fh:
+            data = fh.read()[:20]
+        with open(trunc_gz, "wb") as fh:
+            fh.write(data)
+        for target in (missing, self.dir, empty, garbage, trunc_zip, trunc_tar, trunc_gz):
+            with self.subTest(target=os.path.basename(target)):
+                res = self.run_cli(target)
+                self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+
+    def test_unsupported_zip_compression_exit_3(self):
+        zp = make_zip(self.p("unsup.zip"), [("a.txt", "hello")], compression=zipfile.ZIP_STORED)
+        # Set LFH and CD compression method to 99 (unsupported)
+        with open(zp, "rb") as fh:
+            raw = bytearray(fh.read())
+        struct.pack_into("<H", raw, 8, 99)
+        cd = raw.index(b"PK\x01\x02")
+        struct.pack_into("<H", raw, cd + 10, 99)
+        with open(zp, "wb") as fh:
+            fh.write(raw)
+        res = self.run_cli(zp)
+        self.assertEqual(res.returncode, 3)
+        self.assertNotIn("Traceback", res.stderr)
+
+    # --- CLI contracts ---
+
+    def test_cli_json_schema_and_exit_codes(self):
+        clean = make_zip(self.p("j_clean.zip"), [("ok.txt", "hi")])
+        warn = make_zip(self.p("j_warn.zip"), [("inner.zip", b"x")])
+        bad = make_zip(self.p("j_bad.zip"), [("../pwn", "x")])
+        for path, expected in ((clean, 0), (warn, 1), (bad, 2), (self.p("miss.zip"), 3)):
+            res = self.run_cli(path, "--json")
+            self.assertEqual(res.returncode, expected)
+            data = json.loads(res.stdout)
+            for key in ("archive", "format", "entries", "findings", "summary", "exit_code"):
+                self.assertIn(key, data)
+            self.assertEqual(data["exit_code"], expected)
+
+    def test_cli_extract_refuses_threats_leaves_dir_untouched(self):
+        bad = make_zip(self.p("refuse.zip"), [("safe.txt", "ok"), ("../evil.txt", "no")])
+        out = self.p("should_not_exist")
+        res = self.run_cli(bad, "--extract", out)
+        self.assertEqual(res.returncode, 2)
+        self.assertFalse(os.path.exists(out))
+
+    def test_cli_demo_and_no_color_and_missing_arg(self):
+        res = self.run_cli("--demo", "--no-color")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ZIP_SLIP", res.stdout)
+        self.assertIn("SYMLINK_CHAIN_ESCAPE", res.stdout)
+        self.assertIn("LFH_MISMATCH", res.stdout)
+        self.assertIn("BOMB_RATIO", res.stdout)
+        self.assertIn("UNICODE_BIDI", res.stdout)
+        self.assertIn("SPECIAL_FILE", res.stdout)
+        self.assertIn("SETUID_BIT", res.stdout)
+        self.assertNotIn("\033[", res.stdout)
+        res_empty = self.run_cli()
+        self.assertEqual(res_empty.returncode, 3)
+
+    def test_cli_no_color_env(self):
+        zp = make_zip(self.p("nc.zip"), [("a.txt", "ok")])
+        res = self.run_cli(zp, env={"NO_COLOR": "1"})
+        self.assertEqual(res.returncode, 0)
+        self.assertNotIn("\033[", res.stdout)
+
+    # --- Seeded Fuzz Test (200 mutated archives) ---
+
+    def test_seeded_fuzz_200_mutated_archives(self):
+        rng = random.Random(42)
+        fz_zip = make_zip(self.p("fz_base.zip"), [("dir/a.txt", "hello world" * 10), ("b.txt", "123")])
+        fz_tar = make_tar(self.p("fz_base.tar"), [
+            {"name": "dir/a.txt", "data": b"tar data" * 10},
+            {"name": "lnk", "type": tarfile.SYMTYPE, "linkname": "dir/a.txt"},
+        ])
+        with open(fz_zip, "rb") as fh:
+            base_zip = fh.read()
+        with open(fz_tar, "rb") as fh:
+            base_tar = fh.read()
+        fuzz_path = self.p("fuzz_input")
+        for i in range(200):
+            src = bytearray(base_zip if i % 2 == 0 else base_tar)
+            op = rng.choice(("flip", "truncate", "splice", "zero"))
+            if op == "flip":
+                for _ in range(rng.randint(1, 8)):
+                    src[rng.randrange(len(src))] ^= rng.randint(1, 255)
+            elif op == "truncate":
+                src = src[:rng.randint(0, len(src))]
+            elif op == "splice":
+                a = rng.randrange(len(src))
+                b = min(len(src), a + rng.randint(1, 24))
+                src[a:b] = rng.randbytes(b - a)
+            else:
+                a = rng.randrange(len(src))
+                src[a:min(len(src), a + 16)] = b"\x00" * min(16, len(src) - a)
+            with open(fuzz_path, "wb") as fh:
+                fh.write(src)
+            rep = self.inspect(fuzz_path, max_bytes=1_000_000, max_ratio=50.0, max_files=200)
+            self.assertIn(rep["exit_code"], (0, 1, 2, 3), f"fuzz case {i} op={op}")
+
+    # --- Differential Test vs tarfile.extractall(filter="data") ---
+
+    def test_differential_tar_extraction_matches_stdlib(self):
+        members = [
+            {"name": "alpha/", "type": tarfile.DIRTYPE},
+            {"name": "alpha/one.txt", "data": b"first file\n"},
+            {"name": "alpha/nested/two.bin", "data": bytes(range(256))},
+            {"name": "empty.dat", "data": b""},
+        ]
+        for ext, mode in (("tar", "w"), ("tar.gz", "w:gz")):
+            with self.subTest(ext=ext):
+                tp = make_tar(self.p(f"diff.{ext}"), members, mode=mode)
+                out_p = self.p(f"diff_p_{ext}")
+                out_s = self.p(f"diff_s_{ext}")
+                res = self.run_cli(tp, "--extract", out_p)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                os.makedirs(out_s)
+                with tarfile.open(tp, "r:*") as tf:
+                    tf.extractall(out_s, filter="data")
+                self.assertEqual(tree_files(out_p), tree_files(out_s))
+
+    # --- Sprint Compliance Gate ---
+
+    def test_sprint_compliance_gate(self):
+        with open(SCRIPT, encoding="utf-8") as fh:
+            src = fh.read()
+        rows = src.splitlines()
+        long_lines = [(i + 1, len(r)) for i, r in enumerate(rows) if len(r) > 120]
+        self.assertEqual(long_lines, [], f"Lines > 120 chars: {long_lines}")
+        tree = ast.parse(src)
+        code = set()
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
+                                tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER):
+                code.update(range(tok.start[0], tok.end[0] + 1))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if ast.get_docstring(node, clean=False) is not None:
+                    doc = node.body[0]
+                    others = {n.lineno for n in ast.walk(tree) if isinstance(n, ast.stmt) and n is not doc}
+                    code -= set(range(doc.lineno, doc.end_lineno + 1)) - others
+        self.assertLessEqual(len(code), 285, f"Counted lines {len(code)} > 285")
+        self.assertLessEqual(len(code), 300)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".")[0], sys.stdlib_module_names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertIn(node.module.split(".")[0], sys.stdlib_module_names)
+
+
+if __name__ == "__main__":
+    unittest.main()

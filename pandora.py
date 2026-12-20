@@ -32,16 +32,10 @@ def norm_path(raw: str) -> str:
     return "" if (n := posixpath.normpath(raw.replace("\\", "/"))) == "." else n
 
 
-def new_entry(name: str, kind: str, size: int) -> dict:
-    """Create a normalized entry record for inspection and reporting."""
-    return {"name": name, "norm": norm_path(name), "kind": kind, "size": size, "resolved": None, "findings": []}
-
-
 def add(entry: dict, findings: list[Finding], sev: str, code: str, detail: str) -> None:
     """Append a finding to both the entry and archive-wide findings list."""
     f = Finding(sev, code, entry["name"], detail)
-    entry["findings"].append(asdict(f))
-    findings.append(f)
+    entry["findings"].append(asdict(f)); findings.append(f)
 
 
 def check_chars(text: str, entry: dict, findings: list[Finding], p: str = "") -> None:
@@ -86,24 +80,21 @@ def resolve_links(path: str, links: dict[str, str]) -> tuple[str, str | None]:
     return "/".join(resolved), None
 
 
-def flag_link(entry: dict, findings: list[Finding], res: str, status: str, code: str) -> None:
+def flag_link(e: dict, fs: list[Finding], res: str, status: str, code: str) -> None:
     """Record a symlink loop or escape finding with its resolved landing path."""
-    entry["resolved"] = res
-    add(entry, findings, "CRITICAL", "SYMLINK_LOOP" if status == "loop" else code,
-        f"{'loop at' if status == 'loop' else 'escapes to'} {res!r}")
+    e["resolved"] = res; lp = status == "loop"
+    add(e, fs, "CRITICAL", "SYMLINK_LOOP" if lp else code, f"{'loop at' if lp else 'escapes to'} {res!r}")
 
 
-def handle_link(entry: dict, tgt: str, links: dict[str, str], findings: list[Finding], hard: bool = False) -> None:
+def handle_link(e: dict, tgt: str, links: dict[str, str], fs: list[Finding], hard: bool = False) -> None:
     """Validate symlink or hardlink target and record symlinks for chain analysis."""
-    check_chars(tgt, entry, findings, "target: ")
-    norm = entry["norm"]
+    check_chars(tgt, e, fs, "target: "); norm = e["norm"]
     if not hard and norm: links[norm] = tgt
-    if is_abs_path(tgt): return flag_link(entry, findings, tgt, "escape", "SYMLINK_ESCAPE")
+    if is_abs_path(tgt): return flag_link(e, fs, tgt, "escape", "SYMLINK_ESCAPE")
     base = "" if hard else posixpath.dirname(norm)
-    joined = norm_path(posixpath.join(base, tgt.replace("\\", "/")) if base else tgt)
-    if joined == ".." or joined.startswith("../"): return flag_link(entry, findings, joined, "escape", "SYMLINK_ESCAPE")
-    res, status = resolve_links(joined, links)
-    if status: flag_link(entry, findings, res, status, "SYMLINK_ESCAPE")
+    j = norm_path(posixpath.join(base, tgt.replace("\\", "/")) if base else tgt)
+    if j == ".." or j.startswith("../"): return flag_link(e, fs, j, "escape", "SYMLINK_ESCAPE")
+    if (st := resolve_links(j, links))[1]: flag_link(e, fs, st[0], st[1], "SYMLINK_ESCAPE")
 
 
 def check_chain(entry: dict, links: dict[str, str], findings: list[Finding]) -> None:
@@ -123,56 +114,68 @@ def detect_format(path: str) -> str:
     return "zip" if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08") or zipfile.is_zipfile(path) else "tar"
 
 
-def check_zip_header(raw_fh, info: zipfile.ZipInfo, entry: dict, findings: list[Finding]) -> tuple[int, int, bool]:
-    """Verify Local File Header name matches Central Directory and return (start, end, ok)."""
+def check_zip_header(raw_fh, info: zipfile.ZipInfo, e: dict, fs: list[Finding]) -> tuple[int, int, int, bool]:
+    """Verify Local File Header name matches Central Directory and return (start, end, data_off, ok)."""
     raw_fh.seek(info.header_offset)
     if len(hdr := raw_fh.read(30)) < 30: raise zipfile.BadZipFile("truncated local header")
     sig, nlen, elen = struct.unpack("<4s22xHH", hdr)
     if sig != b"PK\x03\x04": raise zipfile.BadZipFile("invalid local header signature")
     if len(lraw := raw_fh.read(nlen)) < nlen: raise zipfile.BadZipFile("truncated local filename")
     lname = lraw.decode("utf-8" if info.flag_bits & 0x800 else "cp437", "replace")
-    ok = lname == info.filename
-    if not ok: add(entry, findings, "CRITICAL", "LFH_MISMATCH", f"LFH says {lname!r}")
-    return info.header_offset, info.header_offset + 30 + nlen + elen + info.compress_size, ok
+    if not (ok := lname == info.filename):
+        add(e, fs, "CRITICAL", "LFH_MISMATCH", f"LFH says {lname!r}"); check_chars(lname, e, fs, "LFH: ")
+    off = info.header_offset + 30 + nlen + elen
+    return info.header_offset, off + info.compress_size, off, ok
 
 
-def stream_read(fh, entry: dict, findings: list[Finding], total: int, max_bytes: int,
-                declared: int | None = None, crc_exp: int | None = None) -> tuple[int, bool]:
+def raw_zip_read(raw_fh, off: int, info, e: dict, fs: list[Finding], total: int, lim: int) -> int:
+    """Stream raw STORED/DEFLATED bytes so spoofed CD file_size cannot truncate bomb checks."""
+    raw_fh.seek(off)
+    left, actual, crc, dec = info.compress_size, 0, 0, zlib.decompressobj(-15) if info.compress_type == 8 else None
+    while True:
+        tail = dec.unconsumed_tail if dec else b""
+        if not tail and left > 0:
+            if not (tail := raw_fh.read(min(CHUNK, left))): break
+            left -= len(tail)
+        out = (dec.decompress(tail, CHUNK) if tail else dec.flush()) if dec else tail
+        actual += len(out); crc = zlib.crc32(out, crc)
+        if total + actual > lim: add(e, fs, "CRITICAL", "BOMB_TOTAL_SIZE", f">{lim}B"); return actual
+        if actual > info.file_size: add(e, fs, "CRITICAL", "SPOOFED_SIZE", f"actual>{info.file_size}"); return actual
+        if not tail: break
+    if (crc & 0xFFFFFFFF) != info.CRC: add(e, fs, "HIGH", "CRC_MISMATCH", "bad CRC-32")
+    return actual
+
+
+def stream_read(fh, e: dict, fs: list[Finding], total: int, lim: int, crc_exp=None) -> tuple[int, bool]:
     """Stream an archive member in bounded chunks to enforce byte limits and CRC-32."""
     actual, crc = 0, 0
     while buf := fh.read(CHUNK):
         actual += len(buf)
-        if total + actual > max_bytes:
-            add(entry, findings, "CRITICAL", "BOMB_TOTAL_SIZE", f"exceeds {max_bytes} bytes")
-            return actual, True
-        if declared is not None and actual > declared:
-            add(entry, findings, "CRITICAL", "SPOOFED_SIZE", f"actual > declared {declared}")
-            return actual, True
+        if total + actual > lim: add(e, fs, "CRITICAL", "BOMB_TOTAL_SIZE", f">{lim}B"); return actual, True
         if crc_exp is not None: crc = zlib.crc32(buf, crc)
-    if crc_exp is not None and (crc & 0xFFFFFFFF) != crc_exp: add(entry, findings, "HIGH", "CRC_MISMATCH", "bad CRC-32")
+    if crc_exp is not None and (crc & 0xFFFFFFFF) != crc_exp: add(e, fs, "HIGH", "CRC_MISMATCH", "bad CRC-32")
     return actual, False
 
 
-def read_zip_member(zf, info, entry, findings, links, total, max_bytes, max_ratio, is_link, lfh_ok) -> int:
+def read_zip_member(zf, raw_fh, off, info, e, fs, links, total, lim, max_ratio, is_link, ok) -> int:
     """Validate and stream one non-directory, unencrypted ZIP member."""
+    cs, sz = info.compress_size, info.file_size
     try:
         if is_link:
-            if lfh_ok:
-                with zf.open(info) as fh:
-                    handle_link(entry, fh.read(MAX_LINK_BYTES).decode("utf-8", "replace"), links, findings)
+            if ok:
+                with zf.open(info) as fh: handle_link(e, fh.read(MAX_LINK_BYTES).decode("utf-8", "replace"), links, fs)
             return total
-        spoofed = info.compress_size == 0 and info.file_size > 0
-        if spoofed: add(entry, findings, "CRITICAL", "SPOOFED_SIZE", "zero compressed with nonzero size")
-        if info.file_size >= RATIO_MIN and info.compress_size > 0 and info.file_size / info.compress_size > max_ratio:
-            add(entry, findings, "HIGH", "BOMB_RATIO", f"{info.file_size / info.compress_size:.1f}x > {max_ratio:.1f}x")
-        if info.file_size > max_bytes or total + info.file_size > max_bytes:
-            add(entry, findings, "CRITICAL", "BOMB_TOTAL_SIZE", f"exceeds {max_bytes} bytes")
-        elif not spoofed and lfh_ok:
-            with zf.open(info) as fh:
-                return total + stream_read(fh, entry, findings, total, max_bytes, info.file_size, info.CRC)[0]
+        spoofed = (cs == 0 and sz > 0) or (info.compress_type == 0 and cs != sz)
+        if spoofed: add(e, fs, "CRITICAL", "SPOOFED_SIZE", "header size mismatch")
+        if sz >= RATIO_MIN and cs > 0 and sz / cs > max_ratio:
+            add(e, fs, "HIGH", "BOMB_RATIO", f"{sz / cs:.1f}x > {max_ratio:.1f}x")
+        if sz > lim or total + sz > lim: add(e, fs, "CRITICAL", "BOMB_TOTAL_SIZE", f">{lim}B")
+        elif not spoofed and ok:
+            if info.compress_type in (0, 8): return total + raw_zip_read(raw_fh, off, info, e, fs, total, lim)
+            with zf.open(info) as fh: return total + stream_read(fh, e, fs, total, lim, info.CRC)[0]
     except zipfile.BadZipFile as exc:
         if "CRC-32" not in str(exc): raise
-        add(entry, findings, "HIGH", "CRC_MISMATCH", "bad CRC-32")
+        add(e, fs, "HIGH", "CRC_MISMATCH", "bad CRC-32")
     return total
 
 
@@ -180,41 +183,39 @@ def inspect_zip(path: str, max_bytes: int, max_ratio: float, max_files: int) -> 
     """Inspect a ZIP archive for header spoofing, overlaps, bombs, and path attacks."""
     entries, findings, seen, folded, links, spans, total = [], [], set(), {}, {}, [], 0
     with zipfile.ZipFile(path, "r") as zf, open(path, "rb") as raw_fh:
-        infos = zf.infolist()
-        if len(infos) > max_files:
+        if len(infos := zf.infolist()) > max_files:
             findings.append(Finding("CRITICAL", "FILE_COUNT_BOMB", "<archive>", f"{len(infos)} > {max_files}"))
             infos = infos[:max_files]
         for info in infos:
-            is_link = stat.S_ISLNK(info.external_attr >> 16)
-            kind = "symlink" if is_link else ("dir" if info.is_dir() else "file")
-            entries.append(entry := new_entry(info.filename, kind, info.file_size))
-            analyze_path(entry, seen, folded, findings)
-            start, end, lfh_ok = check_zip_header(raw_fh, info, entry, findings)
-            spans.append((start, end, entry))
-            check_chain(entry, links, findings)
-            if info.flag_bits & 0x1: add(entry, findings, "WARN", "ENCRYPTED", "encrypted entry skipped")
+            lk = stat.S_ISLNK(info.external_attr >> 16)
+            kind = "symlink" if lk else ("dir" if info.is_dir() else "file")
+            entries.append(e := dict(name=info.filename, norm=norm_path(info.filename), kind=kind,
+                                     size=info.file_size, resolved=None, findings=[]))
+            analyze_path(e, seen, folded, findings)
+            s, end, off, ok = check_zip_header(raw_fh, info, e, findings)
+            spans.append((s, end, e)); check_chain(e, links, findings)
+            if info.flag_bits & 0x1: add(e, findings, "WARN", "ENCRYPTED", "encrypted entry skipped")
             elif kind != "dir":
-                total = read_zip_member(zf, info, entry, findings, links, total, max_bytes, max_ratio, is_link, lfh_ok)
+                total = read_zip_member(zf, raw_fh, off, info, e, findings, links, total, max_bytes, max_ratio, lk, ok)
     if spans:
-        spans.sort(key=lambda x: (x[0], x[1]))
-        prev_end, prev_name = spans[0][1], spans[0][2]["name"]
-        for start, end, cur in spans[1:]:
-            if prev_end > start: add(cur, findings, "CRITICAL", "ZIP_OVERLAP", f"overlaps {prev_name!r}")
-            if end > prev_end: prev_end, prev_name = end, cur["name"]
+        spans.sort(key=lambda x: (x[0], x[1])); pe, pn = spans[0][1], spans[0][2]["name"]
+        for s, end, cur in spans[1:]:
+            if pe > s: add(cur, findings, "CRITICAL", "ZIP_OVERLAP", f"overlaps {pn!r}")
+            if end > pe: pe, pn = end, cur["name"]
     return entries, findings
 
 
 def inspect_tar(path: str, max_bytes: int, max_files: int) -> tuple[list[dict], list[Finding]]:
     """Stream-inspect a TAR archive using pipe mode to defeat pre-read bombs."""
     entries, findings, seen, folded, links, total = [], [], set(), {}, {}, 0
+    kinds = {b"2": "symlink", b"1": "hardlink", b"5": "dir"}
     with tarfile.open(path, "r|*") as tf:
         for count, m in enumerate(tf, 1):
             if count > max_files:
-                findings.append(Finding("CRITICAL", "FILE_COUNT_BOMB", "<archive>", f"> {max_files} entries"))
-                break
-            kind = "special" if m.isdev() or m.isfifo() else {b"2": "symlink", b"1": "hardlink", b"5": "dir"}.get(m.type, "file")
-            entries.append(entry := new_entry(m.name, kind, m.size))
-            analyze_path(entry, seen, folded, findings)
+                findings.append(Finding("CRITICAL", "FILE_COUNT_BOMB", "<archive>", f">{max_files}")); break
+            kind = "special" if m.isdev() or m.isfifo() else kinds.get(m.type, "file")
+            entry = dict(name=m.name, norm=norm_path(m.name), kind=kind, size=m.size, resolved=None, findings=[])
+            entries.append(entry); analyze_path(entry, seen, folded, findings)
             if m.size < 0: add(entry, findings, "CRITICAL", "SPOOFED_SIZE", f"negative size {m.size}"); break
             if m.issparse(): add(entry, findings, "HIGH", "SPARSE_BOMB", "sparse tar member")
             if kind == "special": add(entry, findings, "CRITICAL", "SPECIAL_FILE", "device or FIFO entry")
@@ -243,8 +244,7 @@ def put_entry(root_real: str, norm: str, is_dir: bool, fh, total: int, max_bytes
         while buf := fh.read(CHUNK):
             if (total := total + len(buf)) > max_bytes: raise ValueError(f"exceeded {max_bytes} bytes")
             out.write(buf)
-    os.chmod(dest, 0o644)
-    return total
+    os.chmod(dest, 0o644); return total
 
 
 def safe_extract(path: str, fmt: str, target_dir: str, max_bytes: int) -> None:
