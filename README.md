@@ -2,8 +2,7 @@
 
 Pre-extraction security inspector and safe streaming extractor for ZIP and TAR archives.
 
-**Discipline:** Sprint (Code Olympics Winter Championship 2026)  
-**Line count:** 285 / 300 counted lines (every line <= 120 characters)  
+**Discipline:** Sprint  
 **Dependencies:** Python 3.10+ standard library only
 
 ## Quick Start
@@ -21,7 +20,7 @@ python3 pandora.py <archive> --extract <dir>
 # Run live demo on compound malicious ZIP and TAR archives (built in a temp dir)
 python3 pandora.py --demo
 
-# Run the test suite (68 unit, adversarial, CVE PoC, fuzz, differential, and Sprint gate tests)
+# Run the test suite (69 unit, adversarial, CVE PoC, fuzz, differential, and Sprint gate tests)
 python3 -m unittest discover -s tests -v
 ```
 
@@ -95,6 +94,4 @@ python3 -m unittest discover -s tests -v
 - **N-step symlink dictionary:** Symlinks are recorded in extraction order as `{norm_link: target}` and every entry is resolved segment-by-segment up to 16 hops. This catches direct escapes, loops, and multi-hop chains (`a -> b`, `b -> /etc`, `a/passwd`) and prints resolved escape arrows (`a/passwd ──► /etc/passwd`).
 - **Staged safe extraction:** `--extract` runs full inspection first, refuses exit code `2` without creating or modifying `<dir>`, extracts only regular files and directories into a temporary staging directory with `os.path.realpath` containment checks and `0o644` permissions, and moves staged files into `<dir>` only after streaming finishes cleanly.
 
-## AI Tool Usage
-
-AI coding assistance was used to implement, test, and refine the code and documentation from the author's design and specifications.
+Generative AI assistance was used to build the project

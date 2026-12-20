@@ -18,7 +18,10 @@ ARCHIVE_ERRORS = (tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error, lz
 @dataclass(frozen=True)
 class Finding:
     """Single security finding attached to an archive entry or the archive itself."""
-    severity: str; code: str; entry: str; detail: str
+    severity: str
+    code: str
+    entry: str
+    detail: str
 
 
 def is_abs_path(raw: str) -> bool:
@@ -183,19 +186,24 @@ def inspect_zip(path: str, max_bytes: int, max_ratio: float, max_files: int) -> 
     entries, fs, seen, folded, links, spans, total = [], [], set(), {}, {}, [], 0
     with zipfile.ZipFile(path, "r") as zf, open(path, "rb") as raw_fh:
         if len(infos := zf.infolist()) > max_files:
-            fs.append(Finding("CRITICAL", "FILE_COUNT_BOMB", "<archive>", f">{max_files}")); infos = infos[:max_files]
+            fs.append(Finding("CRITICAL", "FILE_COUNT_BOMB", "<archive>", f">{max_files}"))
+            infos = infos[:max_files]
         for info in infos:
-            lk = stat.S_ISLNK(info.external_attr >> 16); kind = "symlink" if lk else "dir" if info.is_dir() else "file"
+            lk = stat.S_ISLNK(info.external_attr >> 16)
+            kind = "symlink" if lk else "dir" if info.filename.endswith("/") else "file"
             e = dict(name=info.filename, norm=norm_path(info.filename), kind=kind, size=info.file_size,
                      resolved=None, findings=[])
-            entries.append(e); analyze_path(e, seen, folded, fs)
+            entries.append(e)
+            analyze_path(e, seen, folded, fs)
             s, end, off, ok = check_zip_header(raw_fh, info, e, fs)
-            spans.append((s, end, e)); check_chain(e, links, fs)
+            spans.append((s, end, e))
+            check_chain(e, links, fs)
             if info.flag_bits & 0x1: add(e, fs, "WARN", "ENCRYPTED", "encrypted entry skipped")
             elif kind != "dir":
                 total = read_zip_member(zf, raw_fh, off, info, e, fs, links, total, max_bytes, max_ratio, lk, ok)
         if spans:
-            spans.sort(key=lambda x: (x[0], x[1])); pe, pn = spans[0][1], spans[0][2]["name"]
+            spans.sort(key=lambda x: (x[0], x[1]))
+            pe, pn = spans[0][1], spans[0][2]["name"]
             if spans[0][0] > 0: fs.append(Finding("WARN", "POLYGLOT_PREFIX", "<archive>", f"{spans[0][0]}B"))
             for s, end, cur in spans[1:]:
                 if pe > s: add(cur, fs, "CRITICAL", "ZIP_OVERLAP", f"overlaps {pn!r}")
@@ -263,8 +271,9 @@ def safe_extract(path: str, fmt: str, target_dir: str, max_bytes: int) -> None:
                 for info in zf.infolist():
                     n = norm_path(info.filename)
                     if not n or (info.flag_bits & 0x1) or stat.S_ISLNK(info.external_attr >> 16): continue
-                    with (io.BytesIO() if info.is_dir() else zf.open(info)) as fh:
-                        total = put_entry(root, n, info.is_dir(), fh, total, max_bytes)
+                    is_dir = info.filename.endswith("/")
+                    with (io.BytesIO() if is_dir else zf.open(info)) as fh:
+                        total = put_entry(root, n, is_dir, fh, total, max_bytes)
         else:
             with tarfile.open(path, "r|*") as tf:
                 for m in tf:
@@ -338,13 +347,16 @@ def run_demo(no_color: bool = False) -> int:
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for inspection, JSON reporting, safe extraction, and demo."""
     ap = argparse.ArgumentParser(prog="pandora", description="Inspect ZIP/TAR archives before extraction.")
-    ap.add_argument("archive", nargs="?"); ap.add_argument("--extract", metavar="DIR")
+    ap.add_argument("archive", nargs="?")
+    ap.add_argument("--extract", metavar="DIR")
     for fl in ("--json", "--demo", "--no-color"): ap.add_argument(fl, action="store_true")
     for fl, t, d in (("--max-bytes", int, DEFAULT_MAX_BYTES), ("--max-ratio", float, DEFAULT_MAX_RATIO),
                      ("--max-files", int, DEFAULT_MAX_FILES)): ap.add_argument(fl, type=t, default=d)
     args = ap.parse_args(argv)
     if args.demo: return run_demo(args.no_color)
-    if not args.archive: ap.print_usage(sys.stderr); return 3
+    if not args.archive:
+        ap.print_usage(sys.stderr)
+        return 3
     report = inspect_archive(args.archive, args.max_bytes, args.max_ratio, args.max_files)
     if args.extract and report["exit_code"] < 2:
         try: safe_extract(args.archive, report["format"], args.extract, args.max_bytes)
