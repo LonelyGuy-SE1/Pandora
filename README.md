@@ -1,5 +1,7 @@
 # Pandora
 
+![Pandora inspection flow: sealed, inspect, refuse or extract](assets/pandora_flow.png)
+
 Pre-extraction security inspector and safe streaming extractor for ZIP and TAR archives.
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -7,6 +9,8 @@ Pre-extraction security inspector and safe streaming extractor for ZIP and TAR a
 ![Sprint: 297/300 lines](https://img.shields.io/badge/sprint-297%2F300%20lines-0969DA?style=flat-square)
 ![Tests: 74 passing](https://img.shields.io/badge/tests-74%20passing-2EA043?style=flat-square)
 ![Formats: ZIP and TAR](https://img.shields.io/badge/formats-ZIP%20%7C%20TAR-57606A?style=flat-square)
+
+**Track:** Sprint
 
 ## Quick Start
 
@@ -145,4 +149,4 @@ Rendered output escapes ASCII control chars (`0x00` to `0x1f`, `0x7f`) to block 
 
 ---
 
-Generative AI assistance was used to build the project
+A multi-agent AI setup was used to validate the idea, explore required technical details, and write and perform tests.
