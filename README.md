@@ -27,6 +27,30 @@ python3 pandora.py --demo
 python3 -m unittest discover -s tests -v
 ```
 
+## Demo
+
+Video walkthrough: [assets/pandora_demo.mp4](assets/pandora_demo.mp4)
+
+### Compound archive autopsy (`--demo`)
+
+![pandora --demo](assets/cmd_demo.png)
+
+### Refusing a malicious archive (`--extract`, exit 2)
+
+![pandora --extract refused](assets/cmd_extract_refuse.png)
+
+### Safely extracting a clean archive (`--extract`, exit 0)
+
+![pandora --extract clean](assets/cmd_extract_clean.png)
+
+### Structured JSON report (`--json`)
+
+![pandora --json](assets/cmd_json.png)
+
+### Line count and test suite
+
+![sprint_count and unittest](assets/cmd_tests.png)
+
 ### Options
 
 | Flag | Default | Purpose |
@@ -93,9 +117,32 @@ python3 -m unittest discover -s tests -v
 
 ## Key Design Decisions
 
-- **LFH/DD reconciliation and raw DEFLATE streaming:** `pandora.py` unpacks the 30-byte Local File Header (`<4s3H4x3I2H`) to catch filename, method, CRC, and size differentials (CVE-2026-115905, GHSA-vjvj-3m3f-fgmm, CVE-2026-0866), honoring `0xFFFFFFFF` ZIP64 sentinels and validating trailing Data Descriptors when bit 3 is set. It also scans raw chunks for `PK\x05\x06` outside entry spans (`MULTI_ZIP_EOCD`) and prepended prefixes (`POLYGLOT_PREFIX`). `STORED`/`DEFLATED` payloads stream directly through `zlib.decompressobj(-15)` so a spoofed CD `file_size` cannot truncate bomb detection.
-- **Pipe-mode TAR inspection (`r|*`):** TAR archives (including `.tar.gz`, `.tar.bz2`, and `.tar.xz`) are opened in sequential streaming pipe mode instead of `r:*` with `getmembers()`. Member size limits are enforced before reading or skipping payload bytes, defeating pre-read compressed stream bombs without loading the archive into memory.
-- **N-step symlink dictionary:** Symlinks are recorded in extraction order as `{norm_link: target}` and every entry is resolved segment-by-segment up to 16 hops. This catches direct escapes, loops, and multi-hop chains (`a -> b`, `b -> /etc`, `a/passwd`) and prints resolved escape arrows (`a/passwd ──► /etc/passwd`).
-- **Staged safe extraction and terminal safety:** `--extract` refuses exit code `2` without touching `<dir>`, stages only regular files and directories (`0o644`) with `os.path.realpath` containment (safe internal symlinks are intentionally skipped during extraction), and validates all existing destination components for symlinks before moving any file. Existing regular files at the same path inside `<dir>` are overwritten when extraction succeeds; rendered output escapes ASCII control chars (`0x00` to `0x1f`, `0x7f`) to block terminal ANSI injection.
+### LFH/DD reconciliation and raw DEFLATE streaming
+
+`pandora.py` unpacks the 30-byte Local File Header (`<4s3H4x3I2H`) to catch filename, method, CRC, and size differentials (CVE-2026-115905, GHSA-vjvj-3m3f-fgmm, CVE-2026-0866). It honors `0xFFFFFFFF` ZIP64 sentinels and validates trailing Data Descriptors when bit 3 is set.
+
+It also scans raw chunks for `PK\x05\x06` outside entry spans (`MULTI_ZIP_EOCD`) and prepended prefixes (`POLYGLOT_PREFIX`). `STORED`/`DEFLATED` payloads stream directly through `zlib.decompressobj(-15)` so a spoofed CD `file_size` cannot truncate bomb detection.
+
+### Pipe-mode TAR inspection (`r|*`)
+
+TAR archives (including `.tar.gz`, `.tar.bz2`, and `.tar.xz`) are opened in sequential streaming pipe mode instead of `r:*` with `getmembers()`.
+
+Member size limits are enforced before reading or skipping payload bytes, defeating pre-read compressed stream bombs without loading the archive into memory.
+
+### N-step symlink dictionary
+
+Symlinks are recorded in extraction order as `{norm_link: target}` and every entry is resolved segment-by-segment up to 16 hops.
+
+This catches direct escapes, loops, and multi-hop chains (`a -> b`, `b -> /etc`, `a/passwd`) and prints resolved escape arrows (`a/passwd ──► /etc/passwd`).
+
+### Staged safe extraction and terminal safety
+
+`--extract` refuses exit code `2` without touching `<dir>` and stages only regular files and directories (`0o644`) with `os.path.realpath` containment. Safe internal symlinks are intentionally skipped during extraction.
+
+Before moving staged files, all existing destination components are checked for symlinks. Existing regular files at the same path inside `<dir>` are overwritten when extraction succeeds.
+
+Rendered output escapes ASCII control chars (`0x00` to `0x1f`, `0x7f`) to block terminal ANSI injection.
+
+---
 
 Generative AI assistance was used to build the project
