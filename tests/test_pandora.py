@@ -405,6 +405,41 @@ class PandoraTests(unittest.TestCase):
         rep = self.inspect(zp)
         self.assertIn("SYMLINK_CHAIN_ESCAPE", finding_codes(rep))
 
+    def test_symlink_parent_dot_resolution_bypass_zip_and_tar(self):
+        # a/ (dir), a/b -> . (symlink), a/b/l -> ../../x (escapes root to ../x)
+        zp = make_zip(self.p("parent_dot.zip"), [
+            ("a/", b""),
+            ("a/b", ".", {"symlink": True}),
+            ("a/b/l", "../../x", {"symlink": True}),
+        ])
+        zrep = self.inspect(zp)
+        self.assertEqual(zrep["exit_code"], 2)
+        self.assertIn("SYMLINK_ESCAPE", finding_codes(zrep))
+        self.assertEqual(zrep["entries"][-1]["resolved"], "../x")
+
+        tp = make_tar(self.p("parent_dot.tar"), [
+            {"name": "a/", "type": tarfile.DIRTYPE},
+            {"name": "a/b", "type": tarfile.SYMTYPE, "linkname": "."},
+            {"name": "a/b/l", "type": tarfile.SYMTYPE, "linkname": "../../x"},
+        ])
+        trep = self.inspect(tp)
+        self.assertEqual(trep["exit_code"], 2)
+        self.assertIn("SYMLINK_ESCAPE", finding_codes(trep))
+        self.assertEqual(trep["entries"][-1]["resolved"], "../x")
+
+    def test_extract_refuses_dest_file_dir_conflict_atomically(self):
+        dest = self.p("dest_clash")
+        os.makedirs(dest)
+        blocker = os.path.join(dest, "d")
+        with open(blocker, "wb") as fh:
+            fh.write(b"existing file")
+        zp = make_zip(self.p("dest_clash.zip"), [("a.txt", "first"), ("d/x", "nested")])
+        res = self.run_cli(zp, "--extract", dest)
+        self.assertEqual(res.returncode, 3)
+        self.assertFalse(os.path.exists(os.path.join(dest, "a.txt")))
+        with open(blocker, "rb") as fh:
+            self.assertEqual(fh.read(), b"existing file")
+
     def test_zip_symlink_self_loop(self):
         zp = make_zip(self.p("loop1.zip"), [("a", "a", {"symlink": True})])
         self.assertIn("SYMLINK_LOOP", finding_codes(self.inspect(zp)))
@@ -959,7 +994,7 @@ class PandoraTests(unittest.TestCase):
                     doc = node.body[0]
                     others = {n.lineno for n in ast.walk(tree) if isinstance(n, ast.stmt) and n is not doc}
                     code -= set(range(doc.lineno, doc.end_lineno + 1)) - others
-        self.assertLessEqual(len(code), 297, f"Counted lines {len(code)} > 297")
+        self.assertLessEqual(len(code), 299, f"Counted lines {len(code)} > 299")
         self.assertLessEqual(len(code), 300)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

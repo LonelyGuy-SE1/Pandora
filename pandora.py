@@ -92,10 +92,10 @@ def handle_link(e: dict, tgt: str, links: dict[str, str], fs: list[Finding], har
     check_chars(tgt, e, fs, "target: "); norm = e["norm"]
     if not hard and norm: links[norm] = tgt
     if is_abs_path(tgt): return flag_link(e, fs, tgt, "escape", "SYMLINK_ESCAPE")
-    base = "" if hard else posixpath.dirname(norm)
-    j = norm_path(posixpath.join(base, tgt.replace("\\", "/")) if base else tgt)
-    if j == ".." or j.startswith("../"): return flag_link(e, fs, j, "escape", "SYMLINK_ESCAPE")
-    if (st := resolve_links(j, links))[1]: flag_link(e, fs, st[0], st[1], "SYMLINK_ESCAPE")
+    base, st = ("" if hard else posixpath.dirname(norm)), None
+    if base and (st := resolve_links(base, links))[1]: return flag_link(e, fs, st[0], st[1], "SYMLINK_ESCAPE")
+    t = tgt.replace("\\", "/"); j = f"{st[0]}/{t}" if st and st[0] else t
+    if (rs := resolve_links(j, links))[1]: flag_link(e, fs, rs[0], rs[1], "SYMLINK_ESCAPE")
 
 
 def check_chain(entry: dict, links: dict[str, str], findings: list[Finding]) -> None:
@@ -277,13 +277,14 @@ def safe_extract(path: str, fmt: str, target_dir: str, lim: int) -> None:
         troot, moves = os.path.realpath(target_dir), []
         for cur, _, files in os.walk(staging):
             rel = os.path.relpath(cur, staging); parts = [] if rel == "." else rel.split(os.sep)
-            if any(os.path.islink(os.path.join(target_dir, *parts[:i])) for i in range(1, len(parts) + 1)):
-                raise ValueError(f"symlink in destination: {rel}")
+            for i in range(1, len(parts) + 1):
+                p = os.path.join(target_dir, *parts[:i])
+                if os.path.islink(p) or (os.path.exists(p) and not os.path.isdir(p)): raise ValueError(p)
             out = target_dir if rel == "." else os.path.join(target_dir, rel); rp = os.path.realpath(out)
             if rp != troot and not rp.startswith(troot + os.sep): raise ValueError(f"escapes target: {out}")
             moves.append((None, out))
             for fn in files:
-                if os.path.islink(dst := os.path.join(out, fn)): raise ValueError(f"symlink destination: {dst}")
+                if os.path.islink(dst := os.path.join(out, fn)) or os.path.isdir(dst): raise ValueError(dst)
                 moves.append((os.path.join(cur, fn), dst))
         for src, dst in moves: os.makedirs(dst, exist_ok=True) if src is None else shutil.move(src, dst)
     finally:

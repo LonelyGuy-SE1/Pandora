@@ -6,11 +6,11 @@ Pre-extraction security inspector and safe streaming extractor for ZIP and TAR a
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Dependencies: stdlib only](https://img.shields.io/badge/dependencies-stdlib%20only-2EA043?style=flat-square)
-![Sprint: 297/300 lines](https://img.shields.io/badge/sprint-297%2F300%20lines-0969DA?style=flat-square)
-![Tests: 74 passing](https://img.shields.io/badge/tests-74%20passing-2EA043?style=flat-square)
+![Sprint: 298/300 lines](https://img.shields.io/badge/sprint-298%2F300%20lines-0969DA?style=flat-square)
+![Tests: 76 passing](https://img.shields.io/badge/tests-76%20passing-2EA043?style=flat-square)
 ![Formats: ZIP and TAR](https://img.shields.io/badge/formats-ZIP%20%7C%20TAR-57606A?style=flat-square)
 
-**Track:** Sprint
+**Discipline:** Sprint (Code Olympics Winter Championship 2026)
 
 ## Quick Start
 
@@ -27,7 +27,7 @@ python3 pandora.py <archive> --extract <dir>
 # Run live demo on compound malicious ZIP and TAR archives (built in a temp dir)
 python3 pandora.py --demo
 
-# Run the test suite (74 unit, adversarial, CVE PoC, fuzz, differential, and Sprint gate tests)
+# Run the test suite (76 unit, adversarial, CVE PoC, fuzz, differential, and Sprint gate tests)
 python3 -m unittest discover -s tests -v
 ```
 
@@ -82,7 +82,7 @@ Video walkthrough: [assets/pandora_demo.mp4](assets/pandora_demo.mp4)
 
 | Code | Severity | Detection |
 |---|---|---|
-| `NULL_BYTE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | `\x00` in entry name, link target, or raw ZIP Local File Header |
+| `NULL_BYTE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | `\x00` when exposed in raw ZIP Local File Headers, link targets, or TAR PAX headers (stdlib truncates C-string/CD names at `\x00`) |
 | `ABS_PATH` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Leading `/` or `\`, Windows drive letters (`C:\`, `C:/`), or UNC paths |
 | `ZIP_SLIP` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | `..` traversal escaping extraction root after `/` and `\` normalization |
 | `SYMLINK_ESCAPE` | ![CRITICAL](https://img.shields.io/badge/CRITICAL-CF222E?style=flat-square) | Symlink or hardlink target pointing outside root or to an absolute path |
@@ -118,6 +118,8 @@ Video walkthrough: [assets/pandora_demo.mp4](assets/pandora_demo.mp4)
 - No password-protected archive decryption (encrypted entries are flagged `WARN` and skipped).
 - No multi-level recursive unpacking (nested archives are flagged `WARN: NESTED_ARCHIVE`).
 - No content-level malware/signature scanning inside extracted payloads.
+- No Windows-specific path quirk handling (`C:foo` drive-relative paths, NTFS alternate data streams, reserved device names such as `CON`, or trailing dots/spaces).
+- No 8-byte ZIP64 streaming Data Descriptors (bit 3 validator expects 4-byte CRC/size fields).
 
 ## Key Design Decisions
 
@@ -141,9 +143,9 @@ This catches direct escapes, loops, and multi-hop chains (`a -> b`, `b -> /etc`,
 
 ### Staged safe extraction and terminal safety
 
-`--extract` refuses exit code `2` without touching `<dir>` and stages only regular files and directories (`0o644`) with `os.path.realpath` containment. Safe internal symlinks are intentionally skipped during extraction.
+`--extract` refuses exit code `2` without touching `<dir>` and stages only regular files and directories with `os.path.realpath` containment. Regular file modes are flattened to `0o644` (dropping execute bits), and safe internal symlinks are silently skipped during extraction.
 
-Before moving staged files, all existing destination components are checked for symlinks. Existing regular files at the same path inside `<dir>` are overwritten when extraction succeeds.
+Before moving staged files, all existing destination components are checked for symlinks and file/directory type conflicts so partial writes are avoided. Existing regular files at the same path inside `<dir>` are overwritten when extraction succeeds.
 
 Rendered output escapes ASCII control chars (`0x00` to `0x1f`, `0x7f`) to block terminal ANSI injection.
 
