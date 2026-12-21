@@ -789,12 +789,40 @@ class PandoraTests(unittest.TestCase):
                 self.assertIn("UNICODE_BIDI", finding_codes(rep))
 
     def test_invisible_and_control_chars(self):
-        for ch, label in (("\u200b", "zwsp"), ("\ufeff", "bom"), ("\x07", "bel"), ("\x1b", "esc")):
+        for ch, label in (("\u200b", "zwsp"), ("\ufeff", "bom")):
             with self.subTest(char=label):
                 zp = make_zip(self.p(f"inv_{label}.zip"), [(f"a{ch}b.txt", "x")])
                 rep = self.inspect(zp)
                 self.assertEqual(rep["exit_code"], 1)
                 self.assertIn("INVISIBLE_CHAR", finding_codes(rep))
+        for ch, label in (("\x07", "bel"), ("\x1b", "esc"), ("\n", "lf")):
+            with self.subTest(char=label):
+                zp = make_zip(self.p(f"ctl_{label}.zip"), [(f"x{ch}SUMMARY.txt", "x")])
+                out = self.p(f"ctl_out_{label}")
+                res = self.run_cli(zp, "--extract", out)
+                self.assertEqual(res.returncode, 2)
+                self.assertFalse(os.path.exists(out))
+                self.assertIn("CONTROL_CHAR", finding_codes(self.inspect(zp)))
+
+    def test_extract_reports_skipped_links(self):
+        zp = make_zip(self.p("safe_links.zip"), [("f.txt", "ok"), ("l", "f.txt", {"symlink": True})])
+        zout = self.p("zout_links")
+        res = self.run_cli(zp, "--extract", zout)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(sorted(os.listdir(zout)), ["f.txt"])
+        self.assertIn("skipped 1 link(s)", res.stderr)
+
+        tp = make_tar(self.p("safe_links.tar"), [
+            {"name": "f.txt", "data": b"ok"},
+            {"name": "sym", "type": tarfile.SYMTYPE, "linkname": "f.txt"},
+            {"name": "hl", "type": tarfile.LNKTYPE, "linkname": "f.txt"},
+        ])
+        tout = self.p("tout_links")
+        res = self.run_cli(tp, "--json", "--extract", tout)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(json.loads(res.stdout)["exit_code"], 0)
+        self.assertEqual(sorted(os.listdir(tout)), ["f.txt"])
+        self.assertIn("skipped 2 link(s)", res.stderr)
 
     def test_nested_archives_and_dir_not_flagged(self):
         zp = make_zip(self.p("nested.zip"), [

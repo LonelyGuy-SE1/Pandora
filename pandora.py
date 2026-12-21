@@ -37,11 +37,12 @@ def add(entry: dict, findings: list[Finding], sev: str, code: str, detail: str) 
 
 
 def check_chars(text: str, entry: dict, findings: list[Finding], p: str = "") -> None:
-    """Flag null bytes, bidi overrides, zero-width chars, and ASCII control chars."""
+    """Flag null bytes, bidi overrides, ASCII control chars, and zero-width chars."""
     if "\x00" in text: add(entry, findings, "CRITICAL", "NULL_BYTE", f"{p}null byte")
     if any(c in BIDI for c in text): add(entry, findings, "HIGH", "UNICODE_BIDI", f"{p}bidi override/isolate char")
-    if any(c in INVIS or (c != "\x00" and (ord(c) < 32 or ord(c) == 127)) for c in text):
-        add(entry, findings, "WARN", "INVISIBLE_CHAR", f"{p}invisible/control char")
+    if any(c in INVIS for c in text): add(entry, findings, "WARN", "INVISIBLE_CHAR", f"{p}invisible char")
+    if any(c != "\x00" and (ord(c) < 32 or ord(c) == 127) for c in text):
+        add(entry, findings, "HIGH", "CONTROL_CHAR", f"{p}ASCII control char")
 
 
 def analyze_path(e: dict, seen: dict[str, str], folded: dict[str, str], fs: list[Finding]) -> None:
@@ -166,10 +167,9 @@ def read_zip_member(zf, raw_fh, off, info, e, fs, links, total, lim, max_ratio, 
     """Validate and stream one non-directory, unencrypted ZIP member."""
     cs, sz = info.compress_size, info.file_size
     try:
-        if is_link:
-            if ok:
-                with zf.open(info) as fh: handle_link(e, fh.read(MAX_LINK_BYTES).decode("utf-8", "replace"), links, fs)
-            return total
+        if is_link and ok:
+            with zf.open(info) as fh: handle_link(e, fh.read(MAX_LINK_BYTES).decode("utf-8", "replace"), links, fs)
+        if is_link: return total
         spoofed = (cs == 0 and sz > 0) or (info.compress_type == 0 and cs != sz)
         if spoofed: add(e, fs, "CRITICAL", "SPOOFED_SIZE", "header size mismatch")
         if sz >= RATIO_MIN and cs > 0 and sz / cs > max_ratio:
@@ -257,22 +257,22 @@ def put_entry(root_real: str, norm: str, is_dir: bool, fh, total: int, max_bytes
     os.chmod(dest, 0o644); return total
 
 
-def safe_extract(path: str, fmt: str, target_dir: str, lim: int) -> None:
+def safe_extract(path: str, fmt: str, target_dir: str, lim: int) -> int:
     """Extract only regular files and directories via an isolated staging directory."""
-    staging = tempfile.mkdtemp(prefix=".pandora_"); root, total = os.path.realpath(staging), 0
+    staging = tempfile.mkdtemp(prefix=".pandora_"); root, total, skipped = os.path.realpath(staging), 0, 0
     try:
         if fmt == "zip":
             with zipfile.ZipFile(path, "r") as zf:
                 for info in zf.infolist():
-                    n = norm_path(info.filename)
-                    if not n or (info.flag_bits & 0x1) or stat.S_ISLNK(info.external_attr >> 16): continue
+                    if stat.S_ISLNK(info.external_attr >> 16): skipped += 1; continue
+                    if not (n := norm_path(info.filename)) or (info.flag_bits & 0x1): continue
                     d = info.filename.endswith("/")
                     with (io.BytesIO() if d else zf.open(info)) as fh: total = put_entry(root, n, d, fh, total, lim)
         else:
             with tarfile.open(path, "r|*") as tf:
                 for m in tf:
-                    n = norm_path(m.name)
-                    if n and (m.isdir() or (m.isfile() and (fh := tf.extractfile(m)) is not None)):
+                    if m.issym() or m.islnk(): skipped += 1; continue
+                    if (n := norm_path(m.name)) and (m.isdir() or (m.isfile() and (fh := tf.extractfile(m)))):
                         total = put_entry(root, n, m.isdir(), None if m.isdir() else fh, total, lim)
         troot, moves = os.path.realpath(target_dir), []
         for cur, _, files in os.walk(staging):
@@ -287,8 +287,8 @@ def safe_extract(path: str, fmt: str, target_dir: str, lim: int) -> None:
                 if os.path.islink(dst := os.path.join(out, fn)) or os.path.isdir(dst): raise ValueError(dst)
                 moves.append((os.path.join(cur, fn), dst))
         for src, dst in moves: os.makedirs(dst, exist_ok=True) if src is None else shutil.move(src, dst)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        return skipped
+    finally: shutil.rmtree(staging, ignore_errors=True)
 
 
 def inspect_archive(path: str, max_bytes: int = DEFAULT_MAX_BYTES,
@@ -360,7 +360,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.archive: ap.print_usage(sys.stderr); return 3
     report = inspect_archive(args.archive, args.max_bytes, args.max_ratio, args.max_files)
     if args.extract and report["exit_code"] < 2:
-        try: safe_extract(args.archive, report["format"], args.extract, args.max_bytes)
+        try:
+            sk = safe_extract(args.archive, report["format"], args.extract, args.max_bytes)
+            if sk: print(f"skipped {sk} link(s)", file=sys.stderr)
         except ARCHIVE_ERRORS as exc:
             report["findings"].append(asdict(Finding("ERROR", "EXTRACT_ERROR", args.archive, str(exc))))
             report["exit_code"] = 3
@@ -368,5 +370,4 @@ def main(argv: list[str] | None = None) -> int:
     return report["exit_code"]
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())
