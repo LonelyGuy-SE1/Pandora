@@ -151,4 +151,4 @@ Rendered output escapes ASCII control chars (`0x00` to `0x1f`, `0x7f`) to block 
 
 ---
 
-A multi-agent AI setup was used to validate the idea, explore required technical details, and write and perform tests.
+AI coding assistance was used for CVE research, drafting and refactoring the implementation under the 300-line Sprint cap, and scaffolding adversarial test cases.
