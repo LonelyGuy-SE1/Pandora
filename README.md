@@ -33,7 +33,7 @@ python3 -m unittest discover -s tests -v
 
 ## Demo
 
-Video walkthrough: [assets/pandora_demo.mp4](assets/pandora_demo.mp4)
+Video walkthrough: [Watch on YouTube](https://youtu.be/XCRy81aNP9Y)
 
 ### Compound archive autopsy (`--demo`)
 
